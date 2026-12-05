@@ -33,7 +33,7 @@
 # `.env.producao` — nesse caso o compose recusa subir, e é de propósito: um
 # serviço que recebe mensagem de cliente não pode subir sem credencial e ficar
 # aberto. Quem não quer WhatsApp não precisa de nada dele; para tirá-lo de vez,
-# apague o bloco inteiro e os três volumes no fim do arquivo.
+# apague o bloco inteiro e os quatro volumes no fim do arquivo.
 # =============================================================================
 services:
   # ---------------------------------------------------------------------------
@@ -186,10 +186,20 @@ services:
   # precisa de nada aqui.
   #
   # A VPS precisa de memória a mais. O que está medido do app está na docs/26
-  # §0; o consumo do Evolution é ESTIMATIVA DE MERCADO, e está declarado como não
-  # medido em `artifacts/plano-implantacao-whatsapp.md` (fora deste repositório).
+  # §0. Do Evolution: **224 MB em repouso e 318 MB de pico**, medidos em
+  # contêiner com DUAS instâncias — mas NENHUMA pareada. Sessão pareada carrega
+  # mais (Signal store, sincronização de contatos) e esse número **não foi
+  # medido**. Trate 224 MB como piso, não como número por cliente.
   evolution:
-    image: atendai/evolution-api:v2.1.1
+    # `atendai/evolution-api` NÃO EXISTE MAIS no Docker Hub — 404, conferido em
+    # 05/12/2026. A imagem anterior não subiria nem no primeiro `up`. O
+    # repositório atual é `evoapicloud/evolution-api` (5,1 M pulls, último push
+    # 02/12/2026).
+    #
+    # v2.3.8 e NÃO 2.4.x: a partir da 2.4 a licença exige ativação, e uma
+    # atualização passaria a exigir decisão de licenciamento — que não é decisão
+    # de infraestrutura. Esta é a mesma versão que já roda na VPS do IARX.
+    image: evoapicloud/evolution-api:v2.3.8
     restart: unless-stopped
     depends_on:
       evolution-banco:
@@ -215,7 +225,21 @@ services:
       DATABASE_SAVE_DATA_CHATS: 'false'
       CACHE_REDIS_ENABLED: 'true'
       CACHE_REDIS_URI: redis://evolution-redis:6379/6
-      CACHE_REDIS_PREFIX_KEY: evolution
+      # O PREFIXO FAZ PARTE DA CHAVE DA SESSÃO (`<prefix>:<módulo>:<instanceId>`).
+      # Dois contêineres no MESMO Redis, com o mesmo prefixo, viram `440
+      # connectionReplaced` em laço e derrubam um ao outro sem parar. Com um Redis
+      # por cliente isso não acontece; se um dia dois contêineres dividirem um
+      # Redis, cada um precisa do seu prefixo E do seu banco lógico.
+      CACHE_REDIS_PREFIX_KEY: ${EVOLUTION_REDIS_PREFIX:-evolution}
+      # ESTA LINHA GUARDA A SESSÃO. Com `true`, `defineAuthState()` usa o Redis
+      # (`useMultiFileAuthStateRedisDb`) e o `/evolution/instances` fica VAZIO.
+      # Com `false`, ele cai para a tabela `Session` do Postgres — também
+      # legítimo, e aí quem precisa do backup é o `evolution-banco`.
+      #
+      # Escolher um dos dois e deixar dito é o que evita descobrir no dia da
+      # restauração que o backup guardava o lugar errado, que foi exatamente o
+      # defeito da primeira versão deste arquivo.
+      CACHE_REDIS_SAVE_INSTANCES: 'true'
       CACHE_LOCAL_ENABLED: 'false'
       # Quantos segundos um QR gerado continua válido para ser lido.
       QRCODE_LIMIT: '30'
@@ -224,9 +248,21 @@ services:
       # por engano: isso é operação de quem conecta o número, não de quem olha.
       DEL_INSTANCE: 'false'
     volumes:
-      # AS CREDENCIAIS DE SESSÃO DO BAILEYS FICAM AQUI. Perder este volume é
-      # perder o pareamento de todos os clientes e exigir QR novo de cada um. Ele
-      # entra no `scripts/backup.sh` — ver a seção "O VOLUME DO WHATSAPP".
+      # ATENÇÃO: A SESSÃO DO BAILEYS NÃO ESTÁ AQUI.
+      #
+      # Com `CACHE_REDIS_SAVE_INSTANCES=true` (definido acima), as credenciais vão
+      # para um HASH NO REDIS — `useMultiFileAuthStateRedisDb` chama
+      # `cache.hSet(instanceId, ...)`, e a chave leva o `CACHE_REDIS_PREFIX_KEY`.
+      # O `/evolution/instances` fica VAZIO numa instalação com Redis ligado, e a
+      # tabela `Session` do Postgres também.
+      #
+      # Consequência prática: quem guarda o pareamento é o volume
+      # `evolution_redis`, e é ELE que entra no backup. A primeira versão deste
+      # bloco copiava `/evolution/instances` e produzia um tar vazio — o backup
+      # "passava" e não salvava nada. Ver `scripts/backup.sh`.
+      #
+      # Os volumes abaixo guardam mídia e store. Têm valor, mas perder nenhum dos
+      # dois NÃO exige QR novo.
       - evolution_instances:/evolution/instances
       - evolution_store:/evolution/store
     # SEM `ports`, pelo mesmo motivo do `app`: quem fala com ele é o `app` pela
@@ -257,10 +293,28 @@ services:
   evolution-redis:
     image: redis:7-alpine
     restart: unless-stopped
-    # `--save ''`: o cache guarda estado de conexão e chaves de sessão, e
-    # persistir em disco faria o Redis reescrever o arquivo a cada poucos
-    # segundos para guardar algo que já está no volume do Evolution.
-    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    # PERSISTE DE VERDADE, porque aqui mora a SESSÃO do Baileys (ver o comentário
+    # dos volumes do `evolution`). Com `--save ''` — que era o que este arquivo
+    # tinha — um restart do Redis apagaria o pareamento de TODOS os clientes, e
+    # cada um teria de escanear QR de novo.
+    #
+    # `appendfsync everysec`: perde no máximo ~1 s de escrita num crash abrupto, e
+    # uma credencial de sessão é escrita raras vezes (no pareamento e em cada
+    # rotação de chave). O `--save` periódico fica ligado como segunda rede.
+    command:
+      - 'redis-server'
+      - '--appendonly'
+      - 'yes'
+      - '--appendfsync'
+      - 'everysec'
+      - '--save'
+      - '900 1'
+      - '--save'
+      - '300 10'
+    volumes:
+      # Sem este volume o AOF não sobrevive a `docker compose down`, e o
+      # appendonly de nada serviria.
+      - evolution_redis:/data
     networks: [interna]
 
   # ---------------------------------------------------------------------------
@@ -302,3 +356,5 @@ volumes:
   evolution_instances:
   evolution_store:
   evolution_banco:
+  # ESTE é o que guarda o pareamento (sessão do Baileys).
+  evolution_redis:
