@@ -3,7 +3,7 @@
  *
  * ## Por que isto é um arquivo separado de `registro.ts`
  *
- * `registro.ts` importa os quatro adaptadores, e o de e-mail importa o provedor
+ * `registro.ts` importa os cinco adaptadores, e o de e-mail importa o provedor
  * de envio, que importa `nodemailer`, que abre socket (`node:net`). Nada disso
  * existe no navegador.
  *
@@ -21,11 +21,12 @@
  * regra que esta base aplica entre domínio e transporte, aplicada um nível
  * acima.
  */
-export type TipoDeCanal = 'whatsapp' | 'email' | 'bitrix24' | 'n8n'
+export type TipoDeCanal = 'whatsapp' | 'evolution' | 'email' | 'bitrix24' | 'n8n'
 
 /** Como a tela escreve cada tipo. */
 export const ROTULO_DO_CANAL: Record<TipoDeCanal, string> = {
-  whatsapp: 'WhatsApp',
+  whatsapp: 'WhatsApp (oficial)',
+  evolution: 'Evolution (não oficial)',
   email: 'E-mail',
   bitrix24: 'Bitrix24',
   n8n: 'N8N (genérico)',
@@ -42,6 +43,14 @@ export const EXIGENCIAS_DO_CANAL: Record<TipoDeCanal, string[]> = {
     '`config.app_secret_ref`: a variável com o App Secret (assinatura do webhook)',
     '`config.phone_number_id`: o id do número, do painel da Meta',
     'Na Meta, o verify token do webhook é o MESMO token da URL',
+  ],
+  evolution: [
+    'ATENÇÃO: protocolo não oficial (Baileys). O número PODE SER BANIDO pela Meta, sem aviso e sem recurso.',
+    'Um servidor Evolution API seu, alcançável em https (ele não é servido por esta aplicação)',
+    '`config.base_url`: o endereço do servidor, sem caminho — ex. `https://evolution.suaempresa.com.br`',
+    '`config.instance`: o nome da instância já criada e pareada no painel da Evolution',
+    '`secret_ref`: a variável com a api key da Evolution (envio)',
+    'O webhook da instância aponta para a URL deste canal. A Evolution NÃO assina: quem autentica é o segredo da URL',
   ],
   email: [
     'Um provedor de recebimento (Resend, Postmark, Mailgun) apontando para a URL do canal',
