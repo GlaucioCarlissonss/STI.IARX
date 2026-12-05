@@ -178,6 +178,64 @@ credencial. É a mesma garantia de um webhook do Slack ou do Stripe sem assinatu
 
 ---
 
+## 3.5 WhatsApp pela Evolution API (não oficial)
+
+**Decisão do produto, com o risco à frente.** A §3.1 diz que a Cloud API oficial
+é a única forma que não termina com o número banido, e isso continua verdade. A
+Evolution (protocolo Baileys) viola os termos de uso do WhatsApp e **pode ter o
+número banido sem aviso**. Ela está aqui porque o dono do produto decidiu assim,
+duas vezes, com o conflito apresentado — e o trabalho é entregar o risco visível e
+contido, não recusá-lo.
+
+O que "contido" significa:
+
+- **Adaptador separado, nunca substituto.** O tipo de canal é `evolution`; o
+  `whatsapp` continua sendo a Cloud API. Quem tem número oficial não perde nada.
+  Migrar de volta é trocar o `kind` do canal — não reescrever código.
+- **A tela diz o risco** antes de alguém cadastrar número.
+- **Segredo só no ambiente**, pelo mesmo contrato do ADR-009.
+
+### O que ela NÃO tem, e o que isso custa
+
+| | Cloud API (§3.1) | Evolution (§3.5) |
+|---|---|---|
+| Assinatura do webhook | HMAC `X-Hub-Signature-256` | **não existe** |
+| O que autentica | assinatura + verify token | só o segredo na URL |
+| Risco de mensagem forjada | baixo | **quem descobrir a URL injeta mensagem** |
+| Banimento | não | **sim, sem aviso** |
+| Janela de 24 h / template | sim | não se aplica |
+
+O token de 32 bytes da URL e o fato de ele aparecer uma única vez, na criação,
+são a mitigação inteira. **Não há como fazer melhor nesta API** — é por isso que
+a oficial é a recomendada, e está dito na tela.
+
+### O que a VPS precisa
+
+Dois contêineres a mais (`evolution`, `evolution-banco`) e um de cache
+(`evolution-redis`), todos na rede `interna` e **sem publicar porta**. A api key
+do Evolution é **global na instância** — não existe chave por número. É por isso
+que a recomendação é **um contêiner por cliente** a partir do quarto, e uma
+instância compartilhada só no piloto. O plano completo, com custo em etapas e o
+que ainda não foi medido, está em `artifacts/plano-implantacao-whatsapp.md` fora
+deste repositório.
+
+A `base_url` do canal aponta para o Evolution **pela rede interna**
+(`http://evolution:8080`), e o endpoint que o Evolution chama de volta é o do
+próprio app (`http://app:3000/api/canais/<token>`). **Nada disso sai para a
+internet** — e é assim que a URL do webhook nunca vaza.
+
+### Como provar que está funcionando
+
+O QR Code é lido **por uma pessoa, com o celular do cliente**, uma vez por
+número. Não há como automatizar, e é o que decide se o onboarding leva minutos ou
+dias.
+
+Depois de pareado, a prova mínima é: mandar "teste" do celular do cliente e ver o
+chamado abrir em `/conversas` com o texto; responder no balão de chat e ver a
+mensagem chegar no celular **uma vez só**.
+
+---
+
 ## 4. O que o banco garante (migração 0034)
 
 Quatro tabelas: `channels`, `channel_contacts`, `channel_conversations`,
@@ -227,6 +285,42 @@ ter errado — justamente quando alguém pausou o canal de propósito.
 200 e descartando. A Meta desinscreve um webhook que devolve erro
 repetidamente, e aí religar exigiria refazer a configuração dela. Pausado
 significa "não processe", não "estou quebrado".
+
+---
+
+## 5.1 A fila de saída, e o envio duplo que existia nela
+
+A §5 descreve a fila e por que canal pausado não é falha. Falta o que a migração
+**0066** corrigiu, porque é o tipo de defeito que não aparece em teste de um
+dreno só.
+
+**O que estava errado.** A drenagem lia as linhas `na_fila` e só marcava
+`enviada` **depois** de o provedor responder. Entre um e outro havia uma janela
+de rede inteira. Duas execuções que se sobrepusessem — o agendador de cinco
+minutos e um gatilho imediato disparado pela resposta do atendente — liam as
+**mesmas** linhas e mandavam a **mesma** mensagem duas vezes.
+
+**Medido, em Postgres, não deduzido:** com 3 mensagens na fila e dois drenos
+concorrentes, o desenho antigo produziu **3 envios duplicados**.
+
+**Como está agora.** A reserva é a função `channel_reservar_saida`, um único
+`UPDATE ... FOR UPDATE SKIP LOCKED`. O segundo dreno pula o que o primeiro
+reservou, em vez de esperar por ele. Medido depois: **5 reservadas, 0 repetidas**.
+
+Três consequências que quem for mexer precisa saber:
+
+1. **A fila roda como `service_role`.** A política RLS de `channel_messages` dá
+   SELECT ao papel `authenticated`, e nada mais. Um UPDATE com a sessão do
+   atendente não altera linha nenhuma, e a fila ficaria presa em `enviando`.
+2. **Reserva órfã volta sozinha.** Processo que morre no meio do envio deixa a
+   mensagem em `enviando` para sempre; `channel_devolver_reservas_orfas` a devolve
+   à fila depois de **10 minutos** — janela maior que o timeout de 30 s do envio,
+   de propósito: devolver cedo faria dois processos enviarem a mesma mensagem.
+3. **Responder no balão drena na hora.** O agendador roda a cada 300 s, e num
+   chat isso é o cliente achando que ninguém o atendeu. A ação chama a drenagem
+   por `after()` — depois que a resposta ao atendente sai, com o runtime ainda
+   vivo. Isso só é seguro **por causa da reserva**: no desenho antigo, este
+   gatilho teria sido a causa do envio duplo.
 
 ---
 
@@ -285,3 +379,14 @@ Honestidade sobre o alcance dos testes, do mesmo jeito que em
 - A primeira ligação real de cada provedor pode exigir ajuste de nome de campo.
   Os adaptadores registram o que não souberam ler em vez de descartar, para que o
   ajuste seja possível a partir do que ficou gravado.
+- **O adaptador da Evolution nunca falou com um Evolution de verdade.** Os testes
+  cobrem o contrato e os casos de borda com payload real da 2.x; a rede não foi
+  exercitada.
+- **As migrações 0065 e 0066 foram EXECUTADAS em Postgres de verdade** (PGlite,
+  PostgreSQL em WASM), e não apenas lidas: o CHECK do status `enviando`, a
+  reserva concorrente com `skip locked`, a devolução de reserva órfã e as quatro
+  consultas do cliente de fila. O que **não** rodou foi o conjunto inteiro das 64
+  migrações anteriores junto com elas, que é o que o `supabase db push` faz.
+- **`next build` não rodou.** Não há como compilar o projeto neste ambiente, e
+  é por isso que o primeiro `docker compose -f compose.producao.yml up -d
+  --build` numa VPS de teste é obrigatório antes de qualquer produção.
