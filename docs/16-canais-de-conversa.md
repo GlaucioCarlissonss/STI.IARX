@@ -357,18 +357,25 @@ concorrentes, o desenho antigo produziu **3 envios duplicados**.
 
 **Como está agora.** A reserva é a função `channel_reservar_saida`, um único
 `UPDATE ... FOR UPDATE SKIP LOCKED`. O segundo dreno pula o que o primeiro
-reservou, em vez de esperar por ele. Medido depois: **5 reservadas, 0 repetidas**.
+reservou, em vez de esperar por ele. Medido depois, **contra o schema real** (as
+66 migrações aplicadas): **5 reservadas, 0 repetidas**.
 
-Três consequências que quem for mexer precisa saber:
+Quatro consequências que quem for mexer precisa saber:
 
 1. **A fila roda como `service_role`.** A política RLS de `channel_messages` dá
-   SELECT ao papel `authenticated`, e nada mais. Um UPDATE com a sessão do
-   atendente não altera linha nenhuma, e a fila ficaria presa em `enviando`.
+   SELECT ao papel `authenticated`, e nada mais. Medido: com `set role
+   authenticated`, o UPDATE responde **`permission denied for table
+   channel_messages`**. A fila ficaria presa em `enviando` para sempre.
 2. **Reserva órfã volta sozinha.** Processo que morre no meio do envio deixa a
    mensagem em `enviando` para sempre; `channel_devolver_reservas_orfas` a devolve
    à fila depois de **10 minutos** — janela maior que o timeout de 30 s do envio,
    de propósito: devolver cedo faria dois processos enviarem a mesma mensagem.
-3. **Responder no balão drena na hora.** O agendador roda a cada 300 s, e num
+3. **A reserva usa coluna própria, `reservado_em`, e NÃO `updated_at`.** O
+   trigger `app.touch_updated_at` (migração 0001) reescreve `updated_at` em toda
+   escrita, então ele **nunca envelhece**. Medido: 5 linhas presas há 30 min
+   davam **0 devolvidas** quando a varredura olhava `updated_at`; com
+   `reservado_em`, devolvem **5**. As duas confirmações limpam a coluna.
+4. **Responder no balão drena na hora.** O agendador roda a cada 300 s, e num
    chat isso é o cliente achando que ninguém o atendeu. A ação chama a drenagem
    por `after()` — depois que a resposta ao atendente sai, com o runtime ainda
    vivo. Isso só é seguro **por causa da reserva**: no desenho antigo, este
@@ -434,15 +441,36 @@ Honestidade sobre o alcance dos testes, do mesmo jeito que em
 - **O adaptador da Evolution nunca falou com um Evolution de verdade.** Os testes
   cobrem o contrato e os casos de borda com payload real da 2.x; a rede não foi
   exercitada.
-- **As migrações 0065 e 0066 foram EXECUTADAS em Postgres de verdade** (PGlite,
-  PostgreSQL em WASM), e não apenas lidas: o CHECK do status `enviando`, a
-  reserva concorrente com `skip locked`, a devolução de reserva órfã e as quatro
-  consultas do cliente de fila. O que **não** rodou foi o conjunto inteiro das 64
-  migrações anteriores junto com elas, que é o que o `supabase db push` faz.
-- **`next build` não rodou.** Não há como compilar o projeto neste ambiente, e
-  é por isso que o primeiro `docker compose -f compose.producao.yml up -d
-  --build` numa VPS de teste é obrigatório antes de qualquer produção.
+- **`next build` RODOU** (05/12/2026, Node 26, Turbopack): `Compiled successfully
+  in 47s`, com todas as rotas geradas. Dois avisos de tracing do Turbopack,
+  pré-existentes e não relacionados a este trabalho. `tsc --noEmit` limpo e
+  **861 testes passando** (17 pulados), dos 878 da suíte.
+- **As 66 migrações RODARAM juntas, em ordem, num banco vazio** (PGlite): 125
+  tabelas, 177 funções, 275 policies de RLS, 190 triggers. É o que o `migrar.sh`
+  faz numa VPS — e é a prova que faltava. O harness precisa suprir `pgcrypto`,
+  `unaccent`, o schema `auth` e o `storage` do Supabase.
+- **A fila foi exercitada contra esse schema real**, não contra um esquema
+  reduzido: dois drenos concorrentes reservam **5 e 0, zero repetidas**; com
+  `set role authenticated` o UPDATE responde **`permission denied for table
+  channel_messages`** (o motivo de a fila rodar como `service_role`); a devolução
+  de reserva órfã devolve **5** depois da correção e **0** de novo na sequência.
+- **A entrada foi exercitada contra o schema real**: `channel_ingest` com token
+  errado → `unauthorized`; mensagem válida → `stored`; reentrega do mesmo id →
+  `duplicate`; sem remetente → `malformed`; canal pausado → `unauthorized`.
+  Mensagem só de mídia chega ao comentário como `[foto (print.png)]`.
+- **Dois defeitos foram encontrados por esse teste e corrigidos**: (1) a devolução
+  de reserva órfã usava `updated_at`, e o trigger `app.touch_updated_at` o
+  reescreve em toda escrita — então ele **nunca envelhece** e a devolução
+  devolvia 0; a reserva passou a usar `reservado_em`, que nenhum trigger toca.
+  (2) o teste da fila importava `registrar`, que `registro.ts` não exporta —
+  `tsc` acusava TS2305 e três testes falhavam.
 - **A reconexão sem QR depois de o contêiner morrer não foi observada** — é
   comportamento documentado do Baileys, e a leitura do código da 2.3.8 confirma o
   caminho. Observar exige uma sessão pareada e um restart de propósito, e é a
   primeira coisa a fazer no piloto.
+- **O ensaio de restauração do backup não rodou**:
+  `scripts/ensaio-de-restauracao.sh` precisa de `pg_dump`, `pg_restore` e `psql`
+  reais, e este ambiente não tem os binários do PostgreSQL (só o PGlite,
+  compilado para WASM). O backup novo (Redis + volumes) foi conferido por
+  conteúdo do tar, não por restauração. **Rodar o ensaio é obrigatório antes do
+  piloto**, e é o primeiro item do runbook.
