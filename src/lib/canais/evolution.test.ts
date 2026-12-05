@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { evolution, telefoneDoJid, textoDaMensagem } from './evolution'
+import { evolution, resumoDaMidia, telefoneDoJid, textoDaMensagem } from './evolution'
 import type { CanalResolvido } from './tipos'
 
 /**
@@ -7,7 +7,7 @@ import type { CanalResolvido } from './tipos'
  *
  * Os formatos abaixo seguem o que a Evolution 2.x entrega em `MESSAGES_UPSERT`,
  * incluindo os casos que quebram um adaptador ingênuo: mensagem nossa voltando,
- * grupo, resposta de botão e evento de status.
+ * grupo, resposta de botão, evento de status e mensagem só de mídia.
  *
  * O que NÃO foi testado aqui, e está escrito para não ser confundido com
  * cobertura: a chamada HTTP real de `enviar` (só os caminhos de recusa, que não
@@ -62,6 +62,20 @@ describe('textoDaMensagem', () => {
 
   it('devolve undefined para mídia sem legenda', () => {
     expect(textoDaMensagem({ imageMessage: { fileName: 'a.jpg' } })).toBeUndefined()
+  })
+})
+
+describe('resumoDaMidia', () => {
+  it('um anexo', () => {
+    expect(resumoDaMidia([{ tipo: 'imagem' }])).toBe('[foto]')
+  })
+
+  it('vários anexos contados', () => {
+    expect(resumoDaMidia([{ tipo: 'imagem' }, { tipo: 'audio' }])).toBe('[2 anexos: foto, áudio]')
+  })
+
+  it('sem mídia não gera resumo', () => {
+    expect(resumoDaMidia(undefined)).toBeUndefined()
   })
 })
 
@@ -144,12 +158,69 @@ describe('evolution.normalizar', () => {
     const saida = evolution.normalizar(
       evento({
         key: { remoteJid: '5511911112222@s.whatsapp.net', fromMe: false, id: 'IMG1' },
-        message: { imageMessage: { caption: 'comprovante', fileName: 'recibo.jpg', mediaKey: 'mk1' } },
+        message: {
+          imageMessage: { caption: 'comprovante', fileName: 'recibo.jpg', mediaKey: 'mk1' },
+        },
         messageTimestamp: 1764880100,
       }),
       canal,
     )
     expect(saida[0].midia).toEqual([{ tipo: 'imagem', nome: 'recibo.jpg', id: 'mk1' }])
+  })
+
+  it('foto sem legenda chega como resumo, não como mensagem vazia', () => {
+    /* Defeito encontrado na revisão de 05/12: só-mídia chegava ao chamado como
+       "(mensagem sem texto)", e o atendente não sabia que existia anexo. */
+    const saida = evolution.normalizar(
+      evento({
+        key: { remoteJid: '5511911112222@s.whatsapp.net', fromMe: false, id: 'IMG2' },
+        message: { imageMessage: { fileName: 'recibo.jpg' } },
+        messageTimestamp: 1764880100,
+      }),
+      canal,
+    )
+    expect(saida[0].texto).toBe('[foto (recibo.jpg)]')
+  })
+
+  it('áudio sem legenda chega como [áudio]', () => {
+    const saida = evolution.normalizar(
+      evento({
+        key: { remoteJid: '5511911112222@s.whatsapp.net', fromMe: false, id: 'AUD' },
+        message: { audioMessage: { seconds: 9 } },
+        messageTimestamp: 1764880100,
+      }),
+      canal,
+    )
+    expect(saida[0].texto).toBe('[áudio]')
+  })
+
+  it('texto com anexo: o texto ganha, e a mídia continua indo', () => {
+    const saida = evolution.normalizar(
+      evento({
+        key: { remoteJid: '5511911112222@s.whatsapp.net', fromMe: false, id: 'IMG3' },
+        message: { imageMessage: { caption: 'olha isso', fileName: 'a.jpg' } },
+        messageTimestamp: 1764880100,
+      }),
+      canal,
+    )
+    expect(saida[0].texto).toBe('olha isso')
+    expect(saida[0].midia).toHaveLength(1)
+  })
+
+  it('DESCARTA mensagem sem id do provedor', () => {
+    /* Defeito encontrado na revisão de 05/12: o índice único da ingestão é
+       PARCIAL (`where external_id is not null`), então mensagem sem id entra e,
+       na reentrega do webhook, entra de novo — o cliente lê a mesma pergunta
+       duas vezes no chamado. */
+    const saida = evolution.normalizar(
+      evento({
+        key: { remoteJid: '5511911112222@s.whatsapp.net', fromMe: false },
+        message: { conversation: 'sem id' },
+        messageTimestamp: 1764880100,
+      }),
+      canal,
+    )
+    expect(saida).toHaveLength(0)
   })
 
   it('não verifica assinatura: a Evolution não assina (autentica pela URL)', () => {
