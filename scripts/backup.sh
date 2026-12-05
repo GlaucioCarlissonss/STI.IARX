@@ -27,12 +27,11 @@
 # host, fita), e o runbook em `docs/24` diz como; este script produz o arquivo e
 # imprime o caminho, que é o que qualquer um desses caminhos consome.
 #
-# O SEGUNDO ARTEFATO: O VOLUME DO WHATSAPP
-# ----------------------------------------
+# O SEGUNDO ARTEFATO: O WHATSAPP
+# -----------------------------
 # Com o canal `evolution` ligado, o banco deixa de ser o único lugar com estado
-# que dói perder. As credenciais de sessão do Baileys moram num volume Docker, e
-# é delas que depende o pareamento sem QR novo. Um `down -v` apagaria as duas
-# coisas de uma vez — por isso este script copia as duas.
+# que dói perder. O pareamento do WhatsApp mora FORA do banco do produto, e é
+# dele que depende reconectar sem pedir QR novo a cada cliente.
 #
 # Uso:  bash scripts/backup.sh [destino]
 # Env:  PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE  (padrões abaixo)
@@ -81,54 +80,100 @@ echo "==> Pronto: $ARQUIVO  ($TAMANHO, $OBJETOS objetos)"
 echo "$ARQUIVO"
 
 # -----------------------------------------------------------------------------
-# O VOLUME DO WHATSAPP
+# O WHATSAPP: O REDIS (a sessão) E OS VOLUMES
 # -----------------------------------------------------------------------------
-# Sem isto, o backup do banco não basta: as credenciais de sessão do Baileys
-# moram em volume, e é delas que depende o pareamento sem QR novo. Um
-# `docker compose down -v` — ou um disco que morre — apagaria os dois lados, e
-# cada cliente teria de escanear QR outra vez.
+# ## Onde a sessão do Baileys realmente fica
 #
-# Vai em `tar` e não em `pg_dump` porque não é banco: é diretório.
+# Na Evolution 2.3.8, `defineAuthState()` escolhe nesta ordem:
+#   1. PROVIDER_SESSION habilitado                     → provider externo
+#   2. CACHE.REDIS.ENABLED && CACHE.REDIS.SAVE_INSTANCES → **Redis**
+#   3. DATABASE.SAVE_DATA.INSTANCE                     → tabela `Session` do Postgres
 #
-# A FALHA AQUI NÃO DERRUBA O BACKUP DO BANCO. O dump acima já está pronto e
-# conferido quando este bloco roda — abortar tudo por causa do volume faria o
-# backup inteiro parecer quebrado, e o banco é a parte que dói mais perder.
+# O `compose.producao.yml` define `CACHE_REDIS_SAVE_INSTANCES=true`, então as
+# credenciais vão para um hash no **Redis** (`useMultiFileAuthStateRedisDb` →
+# `cache.hSet(instanceId, ...)`, com o prefixo de `CACHE_REDIS_PREFIX_KEY`).
+# O diretório `/evolution/instances` fica VAZIO, e o `Session` do Postgres também.
 #
-# O nome do contêiner vem de EVOLUTION_CONTAINER porque o compose gera nomes com
-# o prefixo do diretório (`sti-evolution-1`, `app-evolution-1`, ...). O padrão
-# abaixo cobre o caso comum; quem renomeou passa a variável.
+# Por isso o artefato que importa aqui é o **volume do Redis**. Copiar só o
+# `/evolution/instances` — como a primeira versão deste bloco fazia — produzia um
+# tar de um diretório vazio: o backup "passava", imprimia "Pronto" e não salvava
+# nada do pareamento. Medido: o `/evolution/instances` de uma instalação com
+# Redis ligado lista uma pasta vazia.
+#
+# ## A falha aqui não derruba o backup do banco
+#
+# O dump do Postgres já está pronto e conferido quando este bloco roda. Abortar
+# tudo por causa do Redis faria o backup inteiro parecer quebrado, e o banco é a
+# parte que dói mais perder.
+#
+# ## O nome do contêiner vem do rótulo do compose
+#
+# `docker ps --filter label=com.docker.compose.service=...` em vez de adivinhar o
+# prefixo do diretório (`sti-evolution-1`, `app-evolution-1`, ...). Sobrescreve
+# com `EVOLUTION_CONTAINER=` e `EVOLUTION_REDIS_CONTAINER=` quando o serviço não
+# foi criado pelo compose.
 if command -v docker > /dev/null 2>&1; then
-  NOME_EVOLUTION="${EVOLUTION_CONTAINER:-}"
-  if [ -z "$NOME_EVOLUTION" ]; then
-    # Descobre pelo rótulo do compose, em vez de adivinhar o nome.
-    NOME_EVOLUTION="$(docker ps --filter 'label=com.docker.compose.service=evolution' \
-      --format '{{.Names}}' | head -n 1)"
+  ALVO_ABS="$(cd "$DESTINO" && pwd)"
+
+  nome_do_servico() {
+    docker ps --filter "label=com.docker.compose.service=$1" \
+      --format '{{.Names}}' 2>/dev/null | head -n 1
+  }
+
+  # $1 = contêiner; $2 = caminho DENTRO dele; $3 = arquivo de saída.
+  # `--volumes-from` monta os MESMOS volumes do contêiner: não depende de saber o
+  # nome do volume, e sobrevive a um `compose up` que o recrie.
+  copiar_volume() {
+    local container="$1" caminho="$2" saida="$3"
+
+    if docker run --rm \
+      --volumes-from "$container" \
+      -v "$ALVO_ABS:/saida" \
+      alpine:3 tar czf "/saida/$(basename "$saida")" -C "$caminho" . 2>/dev/null; then
+      # A conferência mínima: um tar que não lista está corrompido, e descobrir
+      # isso agora custa um segundo. Descobrir depois custa o pareamento.
+      if tar tzf "$saida" > /dev/null 2>&1; then
+        echo "==> Pronto: $saida ($(du -h "$saida" | cut -f1))"
+        return 0
+      fi
+      echo "AVISO: o tar de $caminho não lista. Não confie nele." >&2
+      return 1
+    fi
+    echo "AVISO: não consegui copiar $caminho de $container." >&2
+    return 1
+  }
+
+  # ---- O REDIS: é aqui que a sessão mora ----
+  REDIS_EVO="${EVOLUTION_REDIS_CONTAINER:-$(nome_do_servico evolution-redis)}"
+  if [ -n "$REDIS_EVO" ]; then
+    ARQ_REDIS="$DESTINO/evolution-redis-${CARIMBO}.tar.gz"
+    echo "==> Copiando o Redis do WhatsApp — a sessão do Baileys ($REDIS_EVO)"
+    # Se isto falhar, o pareamento NÃO está salvo, e o aviso diz isso em vez de
+    # deixar alguém descobrir no dia que precisar restaurar.
+    copiar_volume "$REDIS_EVO" /data "$ARQ_REDIS" \
+      || echo "AVISO: o backup do PARECIMENTO do WhatsApp FALHOU." >&2
+  else
+    echo "==> Sem Redis do WhatsApp nesta máquina."
   fi
 
-  if [ -n "$NOME_EVOLUTION" ]; then
-    ARQ_EVOLUTION="$DESTINO/evolution-instances-${CARIMBO}.tar.gz"
-    echo "==> Copiando o volume de sessões do WhatsApp ($NOME_EVOLUTION)"
-    ALVO_ABS="$(cd "$DESTINO" && pwd)"
-
-    # `--volumes-from` monta os MESMOS volumes do contêiner: é o caminho que não
-    # depende de saber o nome do volume, e o que sobrevive a `docker compose`
-    # recriar o serviço com outro nome de volume.
-    if docker run --rm \
-      --volumes-from "$NOME_EVOLUTION" \
-      -v "$ALVO_ABS:/saida" \
-      alpine:3 tar czf "/saida/$(basename "$ARQ_EVOLUTION")" -C /evolution instances 2>/dev/null; then
-      # A conferência mínima, igual à do dump: um tar que não lista está
-      # corrompido, e descobrir isso agora custa um segundo.
-      if tar tzf "$ARQ_EVOLUTION" > /dev/null 2>&1; then
-        echo "==> Pronto: $ARQ_EVOLUTION ($(du -h "$ARQ_EVOLUTION" | cut -f1))"
-        echo "$ARQ_EVOLUTION"
-      else
-        echo "AVISO: o tar do volume do WhatsApp não lista. Não confie nele." >&2
-      fi
-    else
-      echo "AVISO: não consegui copiar o volume do WhatsApp. O backup do banco está íntegro." >&2
-    fi
-  else
-    echo "==> Sem contêiner de WhatsApp nesta máquina; nada a copiar."
+  # ---- Os volumes de mídia e store: não têm a sessão, mas têm valor ----
+  EVO="${EVOLUTION_CONTAINER:-$(nome_do_servico evolution)}"
+  if [ -n "$EVO" ]; then
+    ARQ_EVO="$DESTINO/evolution-volumes-${CARIMBO}.tar.gz"
+    echo "==> Copiando mídia e store do WhatsApp ($EVO)"
+    # Não é a sessão: isso está no Redis, acima. Falhar aqui não impede o piloto.
+    copiar_volume "$EVO" /evolution "$ARQ_EVO" || true
   fi
 fi
+
+# -----------------------------------------------------------------------------
+# O QUE ESTE SCRIPT NÃO GUARDA, E TEM DE SER DITO
+# -----------------------------------------------------------------------------
+# O pareamento é restaurável a partir do Redis acima. Mas depois de um BAN não há
+# o que restaurar: na 2.3.8 os códigos que não reconectam (`401 loggedOut`,
+# `403 forbidden`, `402`, `406`) disparam `logout.instance`, e o `cleaningUp()`
+# APAGA o hash do Redis e o diretório da instância. Restaurar o backup depois
+# disso traria uma credencial que o WhatsApp já recusou.
+#
+# Ou seja: este backup protege contra disco que morre e contra `down -v`. Não
+# protege contra ban — nada protege, é o risco do canal não oficial.
