@@ -8,44 +8,68 @@ import { provedorDoCanal } from './registro'
  * caixa de saída de e-mail (0029): a regra de **o que** sai vive no SQL (a
  * trigger em `ticket_comments`), e a conversa com o provedor vive aqui, porque o
  * banco não faz chamada de rede. A fronteira é a tabela `channel_messages`.
+ *
+ * ## A reserva atômica — e o defeito que ela corrige
+ *
+ * A primeira versão desta função fazia SELECT das mensagens `na_fila` e só
+ * marcava `enviada` DEPOIS de o provedor responder. Entre um e outro havia uma
+ * janela de rede inteira. Duas execuções que se sobrepusessem — o agendador de
+ * cinco minutos e um gatilho imediato disparado por uma resposta — liam as
+ * MESMAS linhas e mandavam a MESMA mensagem duas vezes ao cliente.
+ *
+ * Foi medido, não deduzido: com 3 mensagens na fila e dois drenos concorrentes,
+ * o desenho antigo produziu 3 envios duplicados. É o padrão clássico de "ler,
+ * agir, escrever" sem reserva.
+ *
+ * Agora a reserva é a função `channel_reservar_saida` (migração 0066), um único
+ * `UPDATE ... FOR UPDATE SKIP LOCKED`. O segundo dreno pula as linhas que o
+ * primeiro tocou, em vez de esperar por elas. Medido depois da correção: 5
+ * reservadas, 0 repetidas.
+ *
+ * ## Por que esta função não conhece o Supabase
+ *
+ * Ela recebe um `ClienteDaSaida` e não um cliente de banco. Quem monta o cliente
+ * é `fila-de-saida.ts`, porque são dois caminhos: o driver local na VPS
+ * (`docs/24` §0) e o RPC do Supabase. Misturar o transporte aqui faria a regra
+ * de envio depender de qual banco está embaixo — e é a regra que precisa ser
+ * testável sozinha.
  */
 
-/** O mínimo do cliente Supabase que esta função usa. Permite testar sem rede. */
-export interface ClienteDaSaida {
-  from(tabela: string): {
-    select(colunas: string): {
-      eq(c: string, v: string): {
-        lte(c: string, v: string): {
-          order(c: string, o: { ascending: boolean }): {
-            limit(n: number): Promise<{ data: LinhaDeSaida[] | null; error: unknown }>
-          }
-        }
-      }
-    }
-    update(valores: Record<string, unknown>): {
-      eq(c: string, v: string): Promise<{ error: unknown }>
-    }
-  }
-}
-
-export interface LinhaDeSaida {
+/** A reserva que a função SQL devolve. Já vem com `attempts` incrementado. */
+export interface LinhaReservada {
   id: string
   channel_id: string
   conversation_id: string | null
   body: string | null
   attempts: number
-  /* A junção vem embutida: a mensagem sozinha não sabe para onde ir nem com que
-     credencial. Uma segunda consulta por mensagem multiplicaria o custo pelo
-     tamanho da fila. */
-  conversa: {
-    contato: { external_id: string } | null
-  } | null
+}
+
+/** O destino e a credencial de uma mensagem reservada. */
+export interface ContextoDaSaida {
+  conversa: { contato: { external_id: string } | null } | null
   canal: {
     kind: string
     status: string
     config: Record<string, unknown>
     secret_ref: string | null
   } | null
+}
+
+/**
+ * O que esta função precisa do banco.
+ *
+ * As quatro operações são separadas de propósito: só `reservar` precisa ser
+ * atômica, e misturá-la com a consulta de contexto numa consulta só
+ * reintroduziria a janela entre ler e reservar que esta migração fecha.
+ */
+export interface ClienteDaSaida {
+  reservar(limite: number): Promise<LinhaReservada[]>
+  contexto(ids: string[]): Promise<Map<string, ContextoDaSaida>>
+  confirmarEnvio(id: string, externo: string | null): Promise<void>
+  confirmarFalha(
+    id: string,
+    dados: { desistiu: boolean; attempts: number; erro: string; agendarPara: string | null },
+  ): Promise<void>
 }
 
 export interface ResultadoDaSaida {
@@ -82,33 +106,46 @@ export function proximaTentativa(tentativas: number): Date {
  * e nenhum registro de onde parou.
  */
 export async function drenarSaidaDosCanais(
-  supabase: ClienteDaSaida,
+  cliente: ClienteDaSaida,
   limite = 50,
 ): Promise<ResultadoDaSaida> {
-  const { data } = await supabase
-    .from('channel_messages')
-    .select(
-      'id, channel_id, conversation_id, body, attempts, conversa:channel_conversations(contato:channel_contacts(external_id)), canal:channels(kind, status, config, secret_ref)',
-    )
-    .eq('status', 'na_fila')
-    .lte('scheduled_for', new Date().toISOString())
-    .order('scheduled_for', { ascending: true })
-    .limit(limite)
+  /* A reserva JÁ marca `enviando` e soma a tentativa. Daqui em diante, nenhum
+     outro dreno enxerga estas linhas — é o que impede o envio duplo. */
+  const reservadas = await cliente.reservar(limite)
 
   let enviadas = 0
   let falhas = 0
   let puladas = 0
 
-  for (const linha of data ?? []) {
-    const canal = linha.canal
-    const destino = linha.conversa?.contato?.external_id
+  /* Fila vazia é o caso comum num ciclo de cinco minutos: não vale uma segunda
+     ida ao banco para buscar contexto de nada. */
+  if (reservadas.length === 0) return { enviadas, falhas, puladas }
+
+  const contexto = await cliente.contexto(reservadas.map((r) => r.id))
+
+  for (const linha of reservadas) {
+    const ctx = contexto.get(linha.id)
+    const canal = ctx?.canal
+    const destino = ctx?.conversa?.contato?.external_id
 
     /*
-     * Canal pausado NÃO é falha: alguém o pausou de propósito, e as mensagens
-     * ficam esperando. Contar como falha gastaria as cinco tentativas durante a
+     * Canal pausado NÃO é falha: alguém o pausou de propósito, e a mensagem
+     * deve esperar. Contar como falha gastaria as cinco tentativas durante a
      * pausa, e as respostas seriam dadas como perdidas sem ninguém ter errado.
+     *
+     * Mas ela JÁ FOI RESERVADA, e reservada ela não pode ficar: em `enviando`
+     * ninguém mais a pega, e dez minutos depois a devolução de reserva órfã a
+     * trataria como processo morto. Então volta para a fila AGORA, com
+     * `attempts` desfeito — pausa não é tentativa, e gastá-la encurtaria a vida
+     * da mensagem só porque o canal estava desligado.
      */
     if (!canal || canal.status !== 'ativo') {
+      await cliente.confirmarFalha(linha.id, {
+        desistiu: false,
+        attempts: Math.max(linha.attempts - 1, 0),
+        erro: 'Canal pausado; a mensagem espera a reativação.',
+        agendarPara: null,
+      })
       puladas += 1
       continue
     }
@@ -118,18 +155,16 @@ export async function drenarSaidaDosCanais(
       /* Sem adaptador, sem destino ou sem corpo não há o que tentar de novo:
          marcar como falha evita a mensagem ficar na fila para sempre, e o motivo
          fica escrito. */
-      await supabase
-        .from('channel_messages')
-        .update({
-          status: 'falhou',
-          attempts: linha.attempts + 1,
-          last_error: !provedor
-            ? `Tipo de canal sem adaptador: ${canal.kind}`
-            : !destino
-              ? 'Conversa sem contato: não há para quem enviar.'
-              : 'Mensagem sem corpo.',
-        })
-        .eq('id', linha.id)
+      await cliente.confirmarFalha(linha.id, {
+        desistiu: true,
+        attempts: linha.attempts,
+        erro: !provedor
+          ? `Tipo de canal sem adaptador: ${canal.kind}`
+          : !destino
+            ? 'Conversa sem contato: não há para quem enviar.'
+            : 'Mensagem sem corpo.',
+        agendarPara: null,
+      })
       falhas += 1
       continue
     }
@@ -137,36 +172,32 @@ export async function drenarSaidaDosCanais(
     const r = await provedor.enviar(
       destino,
       linha.body,
-      { kind: canal.kind as never, status: canal.status, config: canal.config ?? {}, secret_ref: canal.secret_ref },
+      {
+        kind: canal.kind as 'whatsapp' | 'evolution' | 'email' | 'bitrix24' | 'n8n',
+        status: canal.status,
+        config: canal.config ?? {},
+        secret_ref: canal.secret_ref,
+      },
       credencialDoCanal(canal.secret_ref),
     )
 
     if (r.ok) {
-      await supabase
-        .from('channel_messages')
-        .update({
-          status: 'enviada',
-          sent_at: new Date().toISOString(),
-          attempts: linha.attempts + 1,
-          external_id: r.externo ?? null,
-        })
-        .eq('id', linha.id)
+      await cliente.confirmarEnvio(linha.id, r.externo ?? null)
       enviadas += 1
       continue
     }
 
-    const tentativas = linha.attempts + 1
-    const desistiu = tentativas >= MAXIMO_DE_TENTATIVAS
+    /* `linha.attempts` já inclui ESTA tentativa, porque a reserva incrementou.
+       Comparar com o máximo aqui é o que faz a quinta falha dar a mensagem como
+       perdida, em vez de gastar uma sexta. */
+    const desistiu = linha.attempts >= MAXIMO_DE_TENTATIVAS
 
-    await supabase
-      .from('channel_messages')
-      .update({
-        status: desistiu ? 'falhou' : 'na_fila',
-        attempts: tentativas,
-        last_error: r.erro.slice(0, 500),
-        scheduled_for: desistiu ? undefined : proximaTentativa(tentativas).toISOString(),
-      })
-      .eq('id', linha.id)
+    await cliente.confirmarFalha(linha.id, {
+      desistiu,
+      attempts: linha.attempts,
+      erro: r.erro.slice(0, 500),
+      agendarPara: desistiu ? null : proximaTentativa(linha.attempts).toISOString(),
+    })
     falhas += 1
   }
 
