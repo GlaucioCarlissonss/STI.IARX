@@ -8,6 +8,7 @@ import { formatDateTime } from '@/lib/format'
 import { ROTULO_DO_CANAL, type TipoDeCanal } from '@/lib/canais/rotulos'
 import { Badge, Card, PageHeader } from '@/components/ui'
 import { ContatoForm } from './contato-form'
+import { RespostaRapida } from './resposta-rapida'
 
 export const metadata: Metadata = { title: 'Conversa' }
 
@@ -41,11 +42,13 @@ interface Mensagem {
 /**
  * Uma conversa.
  *
- * ## Ela mostra o que aconteceu, e deixa responder no chamado
+ * ## Ela mostra o que aconteceu, e deixa responder dali
  *
- * Não há caixa de resposta aqui, pelo motivo escrito na tela de conversas: dois
- * lugares para responder a mesma coisa produzem duas respostas para "este cliente
- * já foi atendido?". O botão leva ao chamado, que é onde se responde.
+ * O balão de resposta desta tela NÃO é um segundo caminho de saída: ele grava um
+ * comentário público no chamado, e a trigger da migração 0034 enfileira a
+ * mensagem — o mesmo caminho da tela do chamado, com o mesmo registro. A
+ * pergunta "este cliente já foi atendido?" continua tendo uma resposta só. Ver
+ * `resposta-rapida.tsx`.
  *
  * O que esta tela faz de exclusivo é dizer **de quem é o número** — e esse é o
  * trabalho que tira os próximos chamados do anonimato.
@@ -129,7 +132,7 @@ export default async function ConversaPage({ params }: { params: Promise<{ id: s
               href={`/tickets/${conversa.ticket_id}` as Route}
               className="rounded-lg bg-[var(--color-brand)] px-4 py-2 text-sm font-semibold text-[var(--color-on-brand)] hover:bg-[var(--color-brand-ink)]"
             >
-              Responder no chamado #{conversa.ticket_number}
+              Abrir chamado #{conversa.ticket_number}
             </Link>
           ) : undefined
         }
@@ -186,10 +189,21 @@ export default async function ConversaPage({ params }: { params: Promise<{ id: s
               })}
             </ol>
           )}
-          <p className="mt-4 border-t border-[var(--color-border)] pt-3 text-xs text-[var(--color-ink-3)]">
-            Para responder, use o chamado. O comentário público volta pelo canal; a nota interna
-            não sai.
-          </p>
+          {podeClassificar ? (
+            <RespostaRapida
+              conversationId={conversa.conversation_id}
+              desabilitado={!conversa.ticket_id || conversa.status !== 'aberta'}
+              motivo={
+                conversa.status !== 'aberta'
+                  ? 'Esta conversa está fechada. Reabra o chamado para voltar a responder.'
+                  : 'Esta conversa não tem chamado vinculado — o canal está em modo de observação, e a resposta não sairia.'
+              }
+            />
+          ) : (
+            <p className="mt-4 border-t border-[var(--color-border)] pt-3 text-xs text-[var(--color-ink-3)]">
+              Você não tem permissão para responder esta conversa. O histórico fica visível.
+            </p>
+          )}
         </Card>
 
         <div className="flex flex-col gap-6">
