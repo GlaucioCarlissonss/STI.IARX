@@ -16,6 +16,11 @@ import type { ClienteDaSaida, ContextoDaSaida, LinhaReservada } from './saida'
  * Escrever só o caminho do Supabase deixaria o modo local sem fila funcionando,
  * e é o modo local que roda na VPS (`docs/24` §0). Escrever só o local deixaria
  * o projeto quebrado no dia em que ele voltar a usar Supabase.
+ *
+ * ## `reservado_em`
+ *
+ * As duas confirmações limpam `reservado_em`. O motivo está em `saida-sql.ts`:
+ * um valor antigo ali faria a devolução de reserva órfã reenviar a mensagem.
  */
 export async function clienteDaSaida(): Promise<ClienteDaSaida> {
   if (modoLocal()) return clienteDaSaidaLocal()
@@ -137,6 +142,7 @@ export async function clienteDaSaida(): Promise<ClienteDaSaida> {
           sent_at: new Date().toISOString(),
           ...(externo ? { external_id: externo } : {}),
           last_error: null,
+          reservado_em: null,
         })
         .eq('id', id)
       if (error) throw new Error(`Confirmação de envio falhou: ${error.message}`)
@@ -149,6 +155,7 @@ export async function clienteDaSaida(): Promise<ClienteDaSaida> {
           status: dados.desistiu ? 'falhou' : 'na_fila',
           attempts: dados.attempts,
           last_error: dados.erro,
+          reservado_em: null,
           ...(dados.agendarPara ? { scheduled_for: dados.agendarPara } : {}),
         })
         .eq('id', id)
