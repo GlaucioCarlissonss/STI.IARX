@@ -136,11 +136,45 @@ export function midiaDaMensagem(mensagem: unknown): MensagemNormalizada['midia']
     const b = bloco as Record<string, unknown>
     saida.push({
       tipo,
-      nome: primeiroTexto(b['fileName']),
-      id: primeiroTexto(b['mediaKey']),
+      nome: primeiroTexto(b['fileName'], b['title']),
+      id: primeiroTexto(b['mediaKey'], b['directPath'], b['url']),
     })
   }
   return saida.length ? saida : undefined
+}
+
+/**
+ * Um resumo legível do que a mídia é, para quando não há texto.
+ *
+ * ## Por que isto existe
+ *
+ * A ingestão no banco grava o corpo da mensagem em `channel_messages.body` e no
+ * comentário do chamado. Quando o cliente manda SÓ uma foto ou um áudio — que é
+ * a maior parte do que chega num suporte de TI — não há `texto`, e o atendente
+ * lia "(mensagem sem texto)" sem saber que existia um anexo. O anexo em si não é
+ * baixado nesta onda (ver `tipos.ts`), então sem esta linha a informação de que
+ * ALGUÉM MANDOU UMA FOTO se perde por completo.
+ *
+ * O resumo entra em `texto` de propósito: é o único caminho que a ingestão do
+ * banco já grava no comentário do chamado, e exibir mídia de verdade é uma onda
+ * que não é esta.
+ */
+export function resumoDaMidia(midia: MensagemNormalizada['midia']): string | undefined {
+  if (!midia || midia.length === 0) return undefined
+  const nomes: Record<string, string> = {
+    imagem: 'foto',
+    video: 'vídeo',
+    audio: 'áudio',
+    documento: 'documento',
+    figurinha: 'figurinha',
+  }
+  const rotulos = midia.map((m) => {
+    const base = nomes[m.tipo] ?? m.tipo
+    return m.nome ? `${base} (${m.nome})` : base
+  })
+  return rotulos.length === 1
+    ? `[${rotulos[0]}]`
+    : `[${rotulos.length} anexos: ${rotulos.join(', ')}]`
 }
 
 export const evolution: Provedor = {
@@ -182,16 +216,42 @@ export const evolution: Provedor = {
       const de = telefoneDoJid(jid)
       if (!de) continue
 
+      /*
+       * SEM `id` DO PROVEDOR NÃO SE ENTRA.
+       *
+       * A ingestão deduplica por `(channel_id, external_id)` e o índice é
+       * PARCIAL (`where external_id is not null`). Mensagem sem id entra e, se o
+       * webhook reentregar — e a Evolution reentrega quando não recebe 200
+       * rápido —, entra DE NOVO: o cliente lê a mesma pergunta duas vezes no
+       * chamado.
+       *
+       * Perder uma mensagem e registrar isso é melhor que duplicar em silêncio.
+       * O log fica com o jid e o evento para quem for investigar.
+       */
+      const externo = primeiroTexto(chave['id'])
+      if (!externo) {
+        console.error('[evolution] mensagem sem id do provedor, descartada', {
+          jid,
+          event: evento.event,
+        })
+        continue
+      }
+
       const mensagem = d['message']
+      const midia = midiaDaMensagem(mensagem)
+      /* Texto quando existe; senão o resumo do anexo, para a mensagem nunca
+         chegar vazia ao chamado. */
+      const texto = textoDaMensagem(mensagem) ?? resumoDaMidia(midia)
+
       saida.push({
-        externo: primeiroTexto(chave['id']),
+        externo,
         de,
         nome: primeiroTexto(d['pushName']),
-        texto: textoDaMensagem(mensagem)?.slice(0, 20000),
+        texto: texto?.slice(0, 20000),
         /* `messageTimestamp` vem em SEGUNDOS; `dataIso` separa segundos de
            milissegundos pelo tamanho — foi escrito exatamente para isto. */
         em: dataIso(d['messageTimestamp']),
-        midia: midiaDaMensagem(mensagem),
+        midia,
       })
     }
 
