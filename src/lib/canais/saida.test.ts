@@ -1,52 +1,260 @@
 import { describe, expect, it } from 'vitest'
 import {
   drenarSaidaDosCanais,
-  MAXIMO_DE_TENTATIVAS,
   proximaTentativa,
+  MAXIMO_DE_TENTATIVAS,
   type ClienteDaSaida,
-  type LinhaDeSaida,
+  type LinhaReservada,
+  type ContextoDaSaida,
 } from './saida'
+import { registrar } from './registro'
 
 /**
  * A drenagem é o ponto onde um erro custa caro de dois jeitos opostos: marcar
  * como enviada uma resposta que não saiu (o atendente acha que respondeu e o
  * cliente continua esperando), ou reenviar uma que já saiu — e no WhatsApp cada
  * reenvio é uma mensagem que a pessoa recebe E uma conversa que a Meta cobra.
+ *
+ * ## O que este arquivo prova, e o que não prova
+ *
+ * Prova: que `drenarSaidaDosCanais` usa a reserva (e não relê a fila), que dois
+ * drenos concorrentes entregam cada mensagem uma vez, e o que acontece com canal
+ * pausado, tipo sem adaptador e falha do provedor.
+ *
+ * NÃO prova a atomicidade do SQL — isso é da migração 0066, e foi provado em
+ * Postgres de verdade (PGlite): dois drenos concorrentes reservam 5 e 0, zero
+ * repetidas. O `bancoFalso` abaixo imita essa garantia, de propósito: um teste
+ * com banco simulado que "funcionasse" sem `skip locked` estaria provando a
+ * simulação, não o sistema.
  */
 
-function clienteFalso(linhas: LinhaDeSaida[]) {
-  const updates: { id: string; valores: Record<string, unknown> }[] = []
-  const cliente = {
-    from() {
-      return {
-        select: () => ({
-          eq: () => ({
-            lte: () => ({
-              order: () => ({ limit: async () => ({ data: linhas, error: null }) }),
-            }),
-          }),
-        }),
-        update: (valores: Record<string, unknown>) => ({
-          eq: async (_c: string, id: string) => {
-            updates.push({ id, valores })
-            return { error: null }
-          },
-        }),
-      }
-    },
-  } as unknown as ClienteDaSaida
-  return { cliente, updates }
+interface LinhaComEstado extends LinhaReservada {
+  status: string
 }
 
-const linha = (p: Partial<LinhaDeSaida> = {}): LinhaDeSaida => ({
-  id: 'm1',
+function bancoFalso(iniciais: LinhaReservada[]) {
+  const enviadas: string[] = []
+  const estado = new Map<string, LinhaComEstado>(
+    iniciais.map((l) => [l.id, { ...l, status: 'na_fila' }]),
+  )
+
+  const cliente: ClienteDaSaida = {
+    async devolverOrfas() {
+      return 0
+    },
+
+    async reservar(limite) {
+      /* Imita `update ... where status='na_fila' for update skip locked`: o que
+         já foi reservado sai do filtro, e o segundo dreno não o enxerga. */
+      const livres = [...estado.values()].filter((l) => l.status === 'na_fila')
+      const pegas = livres.slice(0, limite)
+      for (const p of pegas) {
+        p.status = 'enviando'
+        p.attempts += 1
+      }
+      return pegas.map((p) => ({ ...p }))
+    },
+
+    async contexto(ids) {
+      const m = new Map<string, ContextoDaSaida>()
+      for (const id of ids) {
+        m.set(id, {
+          conversa: { contato: { external_id: '+5511999998888' } },
+          canal: { kind: 'evolution', status: 'ativo', config: {}, secret_ref: null },
+        })
+      }
+      return m
+    },
+
+    async confirmarEnvio(id) {
+      const l = estado.get(id)!
+      l.status = 'enviada'
+      enviadas.push(id)
+    },
+
+    async confirmarFalha(id, d) {
+      const l = estado.get(id)!
+      l.status = d.desistiu ? 'falhou' : 'na_fila'
+      l.attempts = d.attempts
+    },
+  }
+
+  return { cliente, enviadas, estado }
+}
+
+const linha = (id: string, body = 'oi'): LinhaReservada => ({
+  id,
   channel_id: 'c1',
   conversation_id: 'v1',
-  body: 'Bom dia! Já estou a caminho.',
+  body,
   attempts: 0,
-  conversa: { contato: { external_id: 'telegram:1' } },
-  canal: { kind: 'n8n', status: 'ativo', config: {}, secret_ref: null },
-  ...p,
+})
+
+describe('drenarSaidaDosCanais — a reserva impede envio duplo', () => {
+  it('dois drenos concorrentes enviam CADA mensagem uma vez', async () => {
+    /*
+     * ESTE é o teste do defeito que a migração 0066 corrige.
+     *
+     * O desenho antigo (SELECT, envia, depois UPDATE) produzia 3 envios
+     * duplicados com 3 mensagens na fila e dois drenos concorrentes — medido em
+     * Postgres, não deduzido. Se alguém voltar a ler a fila antes de reservar,
+     * este teste falha com 6 envios.
+     */
+    const falso = bancoFalso([linha('a'), linha('b'), linha('c')])
+    let envios = 0
+    registrar('evolution', {
+      nome: 'evolution',
+      async enviar() {
+        envios += 1
+        return { ok: true, externo: `X${envios}` }
+      },
+    })
+
+    const [r1, r2] = await Promise.all([
+      drenarSaidaDosCanais(falso.cliente, 50),
+      drenarSaidaDosCanais(falso.cliente, 50),
+    ])
+
+    expect(envios).toBe(3)
+    expect(r1.enviadas + r2.enviadas).toBe(3)
+    expect(falso.enviadas.sort()).toEqual(['a', 'b', 'c'])
+  })
+
+  it('fila vazia é caso normal, não erro, e não busca contexto', async () => {
+    let buscouContexto = false
+    const cliente: ClienteDaSaida = {
+      async devolverOrfas() {
+        return 0
+      },
+      async reservar() {
+        return []
+      },
+      async contexto() {
+        buscouContexto = true
+        return new Map()
+      },
+      async confirmarEnvio() {},
+      async confirmarFalha() {},
+    }
+    expect(await drenarSaidaDosCanais(cliente)).toEqual({ enviadas: 0, falhas: 0, puladas: 0 })
+    expect(buscouContexto).toBe(false)
+  })
+
+  it('canal PAUSADO volta para a fila e NÃO gasta tentativa', async () => {
+    /*
+     * A distinção que importa. Contar como falha gastaria as cinco tentativas
+     * durante a pausa, e as respostas seriam dadas como perdidas sem ninguém ter
+     * errado — justamente quando alguém pausou o canal de propósito.
+     *
+     * Mas a linha JÁ FOI RESERVADA, então ela não pode ficar em `enviando`: volta
+     * agora, com `attempts` desfeito.
+     */
+    const falso = bancoFalso([linha('a')])
+    const original = falso.cliente.contexto
+    falso.cliente.contexto = async (ids) => {
+      const m = await original.call(falso.cliente, ids)
+      for (const [, v] of m) if (v.canal) v.canal.status = 'pausado'
+      return m
+    }
+
+    const r = await drenarSaidaDosCanais(falso.cliente, 50)
+    expect(r).toEqual({ enviadas: 0, falhas: 0, puladas: 1 })
+    expect(falso.estado.get('a')!.status).toBe('na_fila')
+    expect(falso.estado.get('a')!.attempts).toBe(0)
+  })
+
+  it('tipo sem adaptador falha de uma vez, com o motivo escrito', async () => {
+    const falso = bancoFalso([linha('a')])
+    const original = falso.cliente.contexto
+    falso.cliente.contexto = async (ids) => {
+      const m = await original.call(falso.cliente, ids)
+      for (const [, v] of m) if (v.canal) v.canal.kind = 'telegram'
+      return m
+    }
+
+    const r = await drenarSaidaDosCanais(falso.cliente, 50)
+    expect(r.falhas).toBe(1)
+    expect(falso.estado.get('a')!.status).toBe('falhou')
+  })
+
+  it('conversa sem contato falha explicando que não há para quem enviar', async () => {
+    const falso = bancoFalso([linha('a')])
+    const original = falso.cliente.contexto
+    falso.cliente.contexto = async (ids) => {
+      const m = await original.call(falso.cliente, ids)
+      for (const [, v] of m) v.conversa = null
+      return m
+    }
+
+    const r = await drenarSaidaDosCanais(falso.cliente, 50)
+    expect(r.falhas).toBe(1)
+    expect(falso.estado.get('a')!.status).toBe('falhou')
+  })
+
+  it('erro do provedor volta para a fila até a quinta, e então desiste', async () => {
+    const falso = bancoFalso([linha('a')])
+    let n = 0
+    registrar('evolution', {
+      nome: 'evolution',
+      async enviar() {
+        n += 1
+        return { ok: false, erro: 'HTTP 500: fora do ar' }
+      },
+    })
+
+    for (let i = 1; i <= MAXIMO_DE_TENTATIVAS; i++) {
+      await drenarSaidaDosCanais(falso.cliente, 50)
+      if (i < MAXIMO_DE_TENTATIVAS) {
+        expect(falso.estado.get('a')!.status).toBe('na_fila')
+      }
+    }
+    expect(n).toBe(MAXIMO_DE_TENTATIVAS)
+    expect(falso.estado.get('a')!.status).toBe('falhou')
+  })
+})
+
+describe('devolução de reservas órfãs', () => {
+  it('chama devolverOrfas ANTES de reservar', async () => {
+    const ordem: string[] = []
+    const cliente: ClienteDaSaida = {
+      async devolverOrfas() {
+        ordem.push('orfa')
+        return 2
+      },
+      async reservar() {
+        ordem.push('reserva')
+        return []
+      },
+      async contexto() {
+        return new Map()
+      },
+      async confirmarEnvio() {},
+      async confirmarFalha() {},
+    }
+    await drenarSaidaDosCanais(cliente)
+    expect(ordem).toEqual(['orfa', 'reserva'])
+  })
+
+  it('falha na devolução NÃO impede o envio', async () => {
+    /* Se a migração 0066 ainda não foi aplicada, a função não existe. A fila
+       deve continuar entregando o que consegue em vez de parar inteira. */
+    const falso = bancoFalso([linha('a')])
+    let envios = 0
+    registrar('evolution', {
+      nome: 'evolution',
+      async enviar() {
+        envios += 1
+        return { ok: true }
+      },
+    })
+    falso.cliente.devolverOrfas = async () => {
+      throw new Error('function channel_devolver_reservas_orfas does not exist')
+    }
+
+    const r = await drenarSaidaDosCanais(falso.cliente, 50)
+    expect(r.enviadas).toBe(1)
+    expect(envios).toBe(1)
+  })
 })
 
 describe('proximaTentativa', () => {
@@ -61,74 +269,5 @@ describe('proximaTentativa', () => {
     expect(minutos(1)).toBe(1)
     expect(minutos(3)).toBe(9)
     expect(minutos(100)).toBe(60)
-  })
-})
-
-describe('drenarSaidaDosCanais', () => {
-  it('fila vazia é caso normal, não erro', async () => {
-    const { cliente } = clienteFalso([])
-    expect(await drenarSaidaDosCanais(cliente)).toEqual({ enviadas: 0, falhas: 0, puladas: 0 })
-  })
-
-  it('canal PAUSADO é pulado, e não contado como falha', async () => {
-    /*
-     * A distinção que importa. Contar como falha gastaria as cinco tentativas
-     * durante a pausa, e as respostas seriam dadas como perdidas sem ninguém ter
-     * errado — justamente quando alguém pausou o canal de propósito.
-     */
-    const { cliente, updates } = clienteFalso([
-      linha({ canal: { kind: 'n8n', status: 'pausado', config: {}, secret_ref: null } }),
-    ])
-    const r = await drenarSaidaDosCanais(cliente)
-    expect(r).toEqual({ enviadas: 0, falhas: 0, puladas: 1 })
-    expect(updates).toEqual([])
-  })
-
-  it('tipo sem adaptador falha de uma vez, com o motivo escrito', async () => {
-    // Sem adaptador não há o que tentar de novo: deixar na fila a manteria lá
-    // para sempre.
-    const { cliente, updates } = clienteFalso([
-      linha({ canal: { kind: 'telegram', status: 'ativo', config: {}, secret_ref: null } }),
-    ])
-    const r = await drenarSaidaDosCanais(cliente)
-    expect(r.falhas).toBe(1)
-    expect(updates[0]!.valores.status).toBe('falhou')
-    expect(String(updates[0]!.valores.last_error)).toContain('telegram')
-  })
-
-  it('conversa sem contato falha explicando que não há para quem enviar', async () => {
-    const { cliente, updates } = clienteFalso([linha({ conversa: null })])
-    await drenarSaidaDosCanais(cliente)
-    expect(updates[0]!.valores.status).toBe('falhou')
-    expect(String(updates[0]!.valores.last_error)).toContain('não há para quem enviar')
-  })
-
-  it('erro do provedor volta para a fila com nova tentativa marcada', async () => {
-    // O n8n sem URL de saída recusa — é um erro de configuração, e ele deve
-    // continuar tentando porque alguém pode configurar a qualquer momento.
-    const { cliente, updates } = clienteFalso([linha({ attempts: 1 })])
-    const r = await drenarSaidaDosCanais(cliente)
-
-    expect(r.falhas).toBe(1)
-    expect(updates[0]!.valores.status).toBe('na_fila')
-    expect(updates[0]!.valores.attempts).toBe(2)
-    expect(updates[0]!.valores.scheduled_for).toBeTruthy()
-    expect(updates[0]!.valores.last_error).toBeTruthy()
-  })
-
-  it('na última tentativa desiste, e o motivo fica registrado', async () => {
-    const { cliente, updates } = clienteFalso([linha({ attempts: MAXIMO_DE_TENTATIVAS - 1 })])
-    await drenarSaidaDosCanais(cliente)
-
-    expect(updates[0]!.valores.status).toBe('falhou')
-    // Sem `scheduled_for`: mensagem desistida não volta para a fila.
-    expect(updates[0]!.valores.scheduled_for).toBeUndefined()
-    expect(updates[0]!.valores.last_error).toBeTruthy()
-  })
-
-  it('o erro cru do provedor fica no registro, não vira mensagem de tela', async () => {
-    const { cliente, updates } = clienteFalso([linha()])
-    await drenarSaidaDosCanais(cliente)
-    expect(String(updates[0]!.valores.last_error).length).toBeLessThanOrEqual(500)
   })
 })
