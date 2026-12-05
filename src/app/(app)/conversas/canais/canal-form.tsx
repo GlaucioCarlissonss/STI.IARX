@@ -18,10 +18,19 @@ import { salvarCanal, type CanalActionState } from '../actions'
  * Os valores são nomes de variáveis de ambiente de exemplo, deliberadamente com
  * cara de nome: a ação recusa qualquer coisa em `*_ref` que não seja um
  * identificador em maiúsculas, inclusive um token colado do painel da Meta.
+ *
+ * O mapa é `Record<TipoDeCanal, string>`: um tipo novo em `rotulos.ts` **não
+ * compila** sem modelo aqui — é a mesma trava do `registro.ts` aplicada à tela.
+ * Tipo sem configuração de exemplo é tipo que alguém cadastra no escuro.
  */
 const MODELO: Record<TipoDeCanal, string> = {
   whatsapp: JSON.stringify(
     { app_secret_ref: 'META_APP_SECRET', phone_number_id: '000000000000000' },
+    null,
+    2,
+  ),
+  evolution: JSON.stringify(
+    { base_url: 'https://evolution.suaempresa.com.br', instance: 'sti-principal' },
     null,
     2,
   ),
@@ -32,6 +41,9 @@ const MODELO: Record<TipoDeCanal, string> = {
 
 const SECRET_EXEMPLO: Record<TipoDeCanal, string> = {
   whatsapp: 'WHATSAPP_TOKEN_MATRIZ',
+  /* A api key da Evolution vai para o ambiente como o token da Meta: o banco
+     guarda só o nome da variável (`secret_ref`). */
+  evolution: 'EVOLUTION_API_KEY',
   email: '',
   bitrix24: 'BITRIX_WEBHOOK_ENTRADA',
   n8n: 'N8N_URL_DE_SAIDA',
@@ -198,7 +210,12 @@ export function CanalForm({
             htmlFor="default_client_id"
             hint="Use só em canal de um cliente só."
           >
-            <select id="default_client_id" name="default_client_id" defaultValue="" className={inputClass}>
+            <select
+              id="default_client_id"
+              name="default_client_id"
+              defaultValue=""
+              className={inputClass}
+            >
               <option value="">Descobrir pelo contato</option>
               {clientes.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -239,10 +256,20 @@ export function CanalForm({
           >
             {copiado ? 'Copiado!' : 'Copiar URL'}
           </button>
+
           {kind === 'whatsapp' && (
             <p className="mt-2 text-xs text-[var(--color-ok-ink)]">
               No painel da Meta, cole esta URL em <strong>Callback URL</strong> e use o trecho final
               dela (depois da última barra) como <strong>Verify token</strong>. São o mesmo valor.
+            </p>
+          )}
+
+          {kind === 'evolution' && (
+            <p className="mt-2 text-xs text-[var(--color-ok-ink)]">
+              No servidor Evolution, aponte o webhook desta instância para a URL acima. Ative os
+              eventos <code>MESSAGES_UPSERT</code>, <code>MESSAGES_SET</code> e{' '}
+              <code>CONNECTION_UPDATE</code>. A Evolution não assina o envio: a URL é a credencial,
+              e quem a tiver consegue injetar mensagem — trate-a como senha.
             </p>
           )}
         </div>
