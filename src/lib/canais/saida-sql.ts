@@ -18,6 +18,10 @@ import type { ClienteDaSaida, ContextoDaSaida, LinhaReservada } from './saida'
  * `security definer`. Um UPDATE com a sessão do atendente não altera linha
  * nenhuma, e a fila ficaria presa em `enviando` até a devolução de reserva órfã.
  *
+ * Medido, não suposto: com `set role authenticated`, o UPDATE na fila responde
+ * **`permission denied for table channel_messages`**. Não é "altera zero linhas
+ * em silêncio" — é recusa explícita, que é melhor, mas igualmente impede o envio.
+ *
  * A fila é global por desenho: cada linha carrega o próprio `tenant_id`, e o
  * destino vem do canal daquela linha. Não há filtro por tenant aqui de
  * propósito — filtrar pelo tenant de quem chamou faria o dreno de um cliente
@@ -35,6 +39,21 @@ const SESSAO_DE_SERVICO = { userId: null, claims: {}, papel: 'service_role' as c
 
 /** Quantos ids por consulta de contexto. */
 const LOTE_DE_CONTEXTO = 100
+
+/*
+ * POR QUE AS DUAS CONFIRMAÇÕES LIMPAM `reservado_em`
+ *
+ * A devolução de reserva órfã (0066) procura linha em `enviando` com
+ * `reservado_em` velho. Se ele ficasse preenchido depois de um envio bem
+ * sucedido, uma linha reaberta mais tarde carregaria uma reserva antiga e seria
+ * devolvida à fila por engano — e a mesma mensagem sairia duas vezes, que é
+ * exatamente o defeito que a reserva existe para impedir.
+ *
+ * `updated_at` NÃO serve para essa varredura: o trigger `app.touch_updated_at`
+ * (migração 0001) o reescreve em toda escrita, então ele nunca envelhece.
+ * Medido: 5 linhas presas há 30 min davam 0 devolvidas quando a varredura
+ * olhava `updated_at`.
+ */
 
 export function clienteDaSaidaLocal(): ClienteDaSaida {
   return {
@@ -115,6 +134,7 @@ export function clienteDaSaidaLocal(): ClienteDaSaida {
                 sent_at      = now(),
                 external_id  = coalesce($2, external_id),
                 last_error   = null,
+                reservado_em = null,
                 updated_at   = now()
           where id = $1`,
         [id, externo],
@@ -129,13 +149,17 @@ export function clienteDaSaidaLocal(): ClienteDaSaida {
          * qualquer jeito deixaria a tabela dizendo "vencida" sobre uma mensagem
          * que já foi dada como perdida — e um relatório de fila passaria a
          * mostrar atraso que não existe.
+         *
+         * `reservado_em = null`: ver o comentário acima de
+         * `clienteDaSaidaLocal`.
          */
         `update public.channel_messages
-            set status       = $2,
-                attempts     = $3,
-                last_error   = $4,
+            set status        = $2,
+                attempts      = $3,
+                last_error    = $4,
                 scheduled_for = coalesce($5::timestamptz, scheduled_for),
-                updated_at   = now()
+                reservado_em  = null,
+                updated_at    = now()
           where id = $1`,
         [id, dados.desistiu ? 'falhou' : 'na_fila', dados.attempts, dados.erro, dados.agendarPara],
       )
