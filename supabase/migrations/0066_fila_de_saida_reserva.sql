@@ -44,13 +44,27 @@ alter table public.channel_messages
   check (status in ('recebida', 'na_fila', 'enviando', 'enviada', 'falhou', 'ignorada'));
 
 -- -----------------------------------------------------------------------------
--- 2. O índice da varredura de reserva órfã
+-- 2. A coluna e o índice da varredura de reserva órfã
 -- -----------------------------------------------------------------------------
--- O `idx_msg_fila` da 0034 é parcial em `status = 'na_fila'` e continua servindo
--- à reserva. Este índice novo serve à VARREDURA do que ficou preso em
--- 'enviando' — consulta por status e por data da reserva.
+-- NÃO é `updated_at`, e isso é o achado que custou um teste.
+--
+-- O `app.touch_updated_at()` da migração 0001 está preso em BEFORE UPDATE de
+-- `channel_messages` (`app.harden_table`) e faz `new.updated_at := now()` em
+-- TODA escrita. Uma coluna mantida assim nunca envelhece: quem grava um valor
+-- antigo nela vê o trigger sobrescrever para agora.
+--
+-- Medido no schema real (as 66 migrações aplicadas num banco vazio): 5 linhas em
+-- 'enviando' envelhecidas à força para 30 minutos atrás continuavam "novas" aos
+-- olhos de `updated_at`, e `channel_devolver_reservas_orfas` devolvia **0**.
+-- Com a coluna abaixo, o mesmo teste devolve **5**.
+--
+-- Consequência de projeto: a reserva precisa de instante próprio, que nenhum
+-- trigger toque. É este.
+alter table public.channel_messages
+  add column if not exists reservado_em timestamptz;
+
 create index if not exists idx_msg_enviando
-  on public.channel_messages (updated_at)
+  on public.channel_messages (reservado_em)
   where status = 'enviando';
 
 -- -----------------------------------------------------------------------------
@@ -79,9 +93,10 @@ as $$
 begin
   return query
   update public.channel_messages m
-     set status     = 'enviando',
-         attempts   = m.attempts + 1,
-         updated_at = now()
+     set status       = 'enviando',
+         attempts     = m.attempts + 1,
+         reservado_em = now(),
+         updated_at   = now()
    where m.id in (
      select f.id
        from public.channel_messages f
@@ -126,11 +141,17 @@ declare
 begin
   with devolvidas as (
     update public.channel_messages
-       set status     = 'na_fila',
-           updated_at = now(),
-           last_error = 'Reserva expirou sem confirmação de envio; devolvida à fila.'
+       set status       = 'na_fila',
+           reservado_em = null,
+           updated_at   = now(),
+           last_error   = 'Reserva expirou sem confirmação de envio; devolvida à fila.'
      where status = 'enviando'
-       and updated_at < now() - make_interval(mins => greatest(coalesce(p_minutos, 10), 1))
+       /* `reservado_em`, e NÃO `updated_at`: o trigger `app.touch_updated_at`
+          reescreve `updated_at` em toda escrita, então ele nunca fica velho e a
+          varredura não acharia nada. Medido antes da correção: 5 linhas presas,
+          0 devolvidas. */
+       and reservado_em is not null
+       and reservado_em < now() - make_interval(mins => greatest(coalesce(p_minutos, 10), 1))
     returning 1
   )
   select count(*) into v_quantas from devolvidas;
@@ -142,4 +163,14 @@ revoke all on function public.channel_devolver_reservas_orfas(integer) from publ
 grant execute on function public.channel_devolver_reservas_orfas(integer) to service_role;
 
 comment on function public.channel_devolver_reservas_orfas(integer) is
-  'Devolve à fila o que ficou preso em enviando (processo morto no meio do envio). Janela de 10 min, maior que o timeout de 30 s do envio.';
+  'Devolve à fila o que ficou preso em enviando (processo morto no meio do envio). Usa reservado_em, e não updated_at, porque o trigger da 0001 reescreve updated_at em toda escrita.';
+
+-- -----------------------------------------------------------------------------
+-- 5. Quem confirma limpa a reserva
+-- -----------------------------------------------------------------------------
+-- As duas confirmações (`confirmarEnvio`/`confirmarFalha` em
+-- `src/lib/canais/saida-sql.ts` e `fila-de-saida.ts`) gravam
+-- `reservado_em = null` ao mudar o status. Sem isso, uma linha reaberta mais
+-- tarde carregaria uma reserva antiga e a devolução de órfã a mandaria para a
+-- fila por engano — e a mesma mensagem sairia duas vezes, que é justamente o
+-- defeito que esta migração existe para impedir.
