@@ -58,11 +58,17 @@ export interface ContextoDaSaida {
 /**
  * O que esta função precisa do banco.
  *
- * As quatro operações são separadas de propósito: só `reservar` precisa ser
- * atômica, e misturá-la com a consulta de contexto numa consulta só
- * reintroduziria a janela entre ler e reservar que esta migração fecha.
+ * As operações são separadas de propósito: só `reservar` precisa ser atômica, e
+ * misturá-la com a consulta de contexto numa consulta só reintroduziria a janela
+ * entre ler e reservar que a migração 0066 fecha.
  */
 export interface ClienteDaSaida {
+  /**
+   * Devolve à fila o que ficou preso em `enviando` (processo morto no meio do
+   * envio). Chamada no começo de cada dreno para que a recuperação seja
+   * automática em vez de depender de alguém lembrar.
+   */
+  devolverOrfas(): Promise<number>
   reservar(limite: number): Promise<LinhaReservada[]>
   contexto(ids: string[]): Promise<Map<string, ContextoDaSaida>>
   confirmarEnvio(id: string, externo: string | null): Promise<void>
@@ -109,6 +115,21 @@ export async function drenarSaidaDosCanais(
   cliente: ClienteDaSaida,
   limite = 50,
 ): Promise<ResultadoDaSaida> {
+  /*
+   * Antes de reservar, devolve o que um processo morto deixou preso. Fica aqui, e
+   * não num job próprio, porque qualquer coisa que drene a fila deve também
+   * desentupi-la — e a devolução é idempotente.
+   *
+   * Falha aqui NÃO impede o envio: se a função SQL não existir ainda (migração
+   * não aplicada), a fila continua andando e o que ela consegue entregar, ela
+   * entrega.
+   */
+  try {
+    await cliente.devolverOrfas()
+  } catch (e) {
+    console.error('[canais] devolver reservas órfãs falhou', e instanceof Error ? e.message : e)
+  }
+
   /* A reserva JÁ marca `enviando` e soma a tentativa. Daqui em diante, nenhum
      outro dreno enxerga estas linhas — é o que impede o envio duplo. */
   const reservadas = await cliente.reservar(limite)
