@@ -25,6 +25,15 @@
 #  · O app NÃO publica porta. Quem fala com a internet é o Caddy.
 #  · Nenhum seed, nenhuma senha de exemplo, nenhum usuário de demonstração.
 #  · Um agendador de verdade chama os trabalhos — não a aba aberta de alguém.
+#
+# O BLOCO DO WHATSAPP (Evolution) É OPCIONAL
+# ------------------------------------------
+# Ele está no fim, antes do Caddy, e não interfere em nada se as variáveis
+# `EVOLUTION_API_KEY` e `EVOLUTION_DB_PASSWORD` não estiverem no
+# `.env.producao` — nesse caso o compose recusa subir, e é de propósito: um
+# serviço que recebe mensagem de cliente não pode subir sem credencial e ficar
+# aberto. Quem não quer WhatsApp não precisa de nada dele; para tirá-lo de vez,
+# apague o bloco inteiro e os três volumes no fim do arquivo.
 # =============================================================================
 services:
   # ---------------------------------------------------------------------------
@@ -116,6 +125,11 @@ services:
       MAIL_FROM: ${MAIL_FROM:-}
       ALERTA_OPERACAO_EMAIL: ${ALERTA_OPERACAO_EMAIL:-}
       ALERTA_OPERACAO_WEBHOOK: ${ALERTA_OPERACAO_WEBHOOK:-}
+      # A api key do Evolution, se o bloco dele estiver ativo. O NOME aqui e o
+      # `channels.secret_ref` do canal têm de ser o MESMO (`EVOLUTION_API_KEY`),
+      # senão `credencialDoCanal` devolve null e a resposta não sai — com a fila
+      # marcando "Canal sem api key" em `last_error`.
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY:-}
     volumes:
       # Anexos de chamado e fotos de ativo. Em volume, e não na imagem: um
       # `docker compose build` apagaria o que foi enviado.
@@ -160,6 +174,96 @@ services:
     networks: [interna]
 
   # ---------------------------------------------------------------------------
+  # Evolution API — o WhatsApp não oficial (docs/16 §3.5)
+  # ---------------------------------------------------------------------------
+  # DECISÃO DECLARADA, com o risco à frente: é o protocolo Baileys, que viola os
+  # termos do WhatsApp e pode ter o número BANIDO sem aviso. O canal `whatsapp`
+  # oficial (Cloud API da Meta, src/lib/canais/whatsapp.ts) continua existindo e
+  # continua sendo o recomendado. Este bloco atende o tipo de canal `evolution`.
+  #
+  # SEM ESTE BLOCO O SISTEMA FUNCIONA INTEIRO: canais `evolution` ficam sem
+  # servidor e as respostas esperam. Quem não quer o WhatsApp não oficial não
+  # precisa de nada aqui.
+  #
+  # A VPS precisa de memória a mais. O que está medido do app está na docs/26
+  # §0; o consumo do Evolution é ESTIMATIVA DE MERCADO, e está declarado como não
+  # medido em `artifacts/plano-implantacao-whatsapp.md` (fora deste repositório).
+  evolution:
+    image: atendai/evolution-api:v2.1.1
+    restart: unless-stopped
+    depends_on:
+      evolution-banco:
+        condition: service_healthy
+      evolution-redis:
+        condition: service_started
+    environment:
+      # A api key que o STI usa em `channels.secret_ref`. Ela é GLOBAL nesta
+      # instância do Evolution — NÃO existe chave por número. É por isso que a
+      # recomendação é um contêiner por cliente a partir do quarto, e uma
+      # instância compartilhada só no piloto (plano de implantação §3).
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:?defina EVOLUTION_API_KEY no .env.producao}
+      DATABASE_ENABLED: 'true'
+      DATABASE_PROVIDER: postgresql
+      DATABASE_CONNECTION_URI: postgresql://evolution:${EVOLUTION_DB_PASSWORD}@evolution-banco:5432/evolution
+      DATABASE_SAVE_DATA_INSTANCE: 'true'
+      # As MENSAGENS não ficam no banco do Evolution: quem guarda é o STI, em
+      # `channel_messages`. Guardar nos dois criaria duas verdades sobre "o que o
+      # cliente disse", e a segunda envelheceria sem ninguém notar.
+      DATABASE_SAVE_DATA_NEW_MESSAGE: 'false'
+      DATABASE_SAVE_MESSAGE_UPDATE: 'false'
+      DATABASE_SAVE_DATA_CONTACTS: 'false'
+      DATABASE_SAVE_DATA_CHATS: 'false'
+      CACHE_REDIS_ENABLED: 'true'
+      CACHE_REDIS_URI: redis://evolution-redis:6379/6
+      CACHE_REDIS_PREFIX_KEY: evolution
+      CACHE_LOCAL_ENABLED: 'false'
+      # Quantos segundos um QR gerado continua válido para ser lido.
+      QRCODE_LIMIT: '30'
+      LOG_LEVEL: ERROR
+      # `false` para que apagar uma instância na tela não apague o pareamento
+      # por engano: isso é operação de quem conecta o número, não de quem olha.
+      DEL_INSTANCE: 'false'
+    volumes:
+      # AS CREDENCIAIS DE SESSÃO DO BAILEYS FICAM AQUI. Perder este volume é
+      # perder o pareamento de todos os clientes e exigir QR novo de cada um. Ele
+      # entra no `scripts/backup.sh` — ver a seção "O VOLUME DO WHATSAPP".
+      - evolution_instances:/evolution/instances
+      - evolution_store:/evolution/store
+    # SEM `ports`, pelo mesmo motivo do `app`: quem fala com ele é o `app` pela
+    # rede interna, no `base_url` do canal. Expor à internet só seria necessário
+    # para abrir o painel do Evolution e ler o QR de uma máquina de fora, e o
+    # caminho certo para isso é túnel SSH (docs/24 §7).
+    networks: [interna]
+
+  evolution-banco:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: evolution
+      POSTGRES_PASSWORD: ${EVOLUTION_DB_PASSWORD:?defina EVOLUTION_DB_PASSWORD}
+      POSTGRES_DB: evolution
+    # Banco PRÓPRIO, e não o `banco` do STI: misturar o schema de uma ferramenta
+    # de terceiro com o schema do produto faria um `pg_dump` do produto levar
+    # junto tabelas que ninguém aqui mantém.
+    volumes:
+      - evolution_banco:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U evolution -d evolution']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [interna]
+
+  evolution-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # `--save ''`: o cache guarda estado de conexão e chaves de sessão, e
+    # persistir em disco faria o Redis reescrever o arquivo a cada poucos
+    # segundos para guardar algo que já está no volume do Evolution.
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    networks: [interna]
+
+  # ---------------------------------------------------------------------------
   # O proxy e o TLS
   # ---------------------------------------------------------------------------
   caddy:
@@ -194,3 +298,7 @@ volumes:
   arquivos:
   caddy_dados:
   caddy_config:
+  # Do WhatsApp (Evolution). Ver o bloco de serviços acima e docs/16 §3.5.
+  evolution_instances:
+  evolution_store:
+  evolution_banco:
