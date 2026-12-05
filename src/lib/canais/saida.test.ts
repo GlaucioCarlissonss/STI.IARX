@@ -7,13 +7,21 @@ import {
   type LinhaReservada,
   type ContextoDaSaida,
 } from './saida'
-import { registrar } from './registro'
 
 /**
  * A drenagem é o ponto onde um erro custa caro de dois jeitos opostos: marcar
  * como enviada uma resposta que não saiu (o atendente acha que respondeu e o
  * cliente continua esperando), ou reenviar uma que já saiu — e no WhatsApp cada
  * reenvio é uma mensagem que a pessoa recebe E uma conversa que a Meta cobra.
+ *
+ * ## Por que o adaptador é o REAL, com `fetch` stubado
+ *
+ * O mapa de `registro.ts` é fixo (`Record<TipoDeCanal, Provedor>`) e não aceita
+ * troca em tempo de execução — o que é bom, porque é ele que garante que um tipo
+ * de canal sem adaptador não compila. Em vez de contornar isso com um registro
+ * falso (que não existia, e por isso este arquivo não compilava), o teste usa o
+ * adaptador de verdade e intercepta `fetch`: assim ele prova o caminho real de
+ * `enviar`, e não um dublê.
  *
  * ## O que este arquivo prova, e o que não prova
  *
@@ -22,10 +30,10 @@ import { registrar } from './registro'
  * pausado, tipo sem adaptador e falha do provedor.
  *
  * NÃO prova a atomicidade do SQL — isso é da migração 0066, e foi provado em
- * Postgres de verdade (PGlite): dois drenos concorrentes reservam 5 e 0, zero
- * repetidas. O `bancoFalso` abaixo imita essa garantia, de propósito: um teste
- * com banco simulado que "funcionasse" sem `skip locked` estaria provando a
- * simulação, não o sistema.
+ * Postgres de verdade (PGlite, com as 66 migrações aplicadas): dois drenos
+ * concorrentes reservam 5 e 0, zero repetidas. O `bancoFalso` abaixo imita essa
+ * garantia, de propósito: um teste com banco simulado que "funcionasse" sem
+ * `skip locked` estaria provando a simulação, não o sistema.
  */
 
 interface LinhaComEstado extends LinhaReservada {
@@ -60,7 +68,15 @@ function bancoFalso(iniciais: LinhaReservada[]) {
       for (const id of ids) {
         m.set(id, {
           conversa: { contato: { external_id: '+5511999998888' } },
-          canal: { kind: 'evolution', status: 'ativo', config: {}, secret_ref: null },
+          canal: {
+            kind: 'n8n',
+            status: 'ativo',
+            /* URL https: o adaptador recusa http, porque o texto da conversa
+               viaja nela. Sem ela, todo envio cairia em "sem URL de saída" e o
+               teste de reserva não provaria nada sobre envio. */
+            config: { url: 'https://saida.exemplo.com/hook' },
+            secret_ref: null,
+          },
         })
       }
       return m
@@ -102,22 +118,24 @@ describe('drenarSaidaDosCanais — a reserva impede envio duplo', () => {
      */
     const falso = bancoFalso([linha('a'), linha('b'), linha('c')])
     let envios = 0
-    registrar('evolution', {
-      nome: 'evolution',
-      async enviar() {
-        envios += 1
-        return { ok: true, externo: `X${envios}` }
-      },
-    })
+    const original = globalThis.fetch
+    globalThis.fetch = (async () => {
+      envios += 1
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
 
-    const [r1, r2] = await Promise.all([
-      drenarSaidaDosCanais(falso.cliente, 50),
-      drenarSaidaDosCanais(falso.cliente, 50),
-    ])
+    try {
+      const [r1, r2] = await Promise.all([
+        drenarSaidaDosCanais(falso.cliente, 50),
+        drenarSaidaDosCanais(falso.cliente, 50),
+      ])
 
-    expect(envios).toBe(3)
-    expect(r1.enviadas + r2.enviadas).toBe(3)
-    expect(falso.enviadas.sort()).toEqual(['a', 'b', 'c'])
+      expect(envios).toBe(3)
+      expect(r1.enviadas + r2.enviadas).toBe(3)
+      expect(falso.enviadas.sort()).toEqual(['a', 'b', 'c'])
+    } finally {
+      globalThis.fetch = original
+    }
   })
 
   it('fila vazia é caso normal, não erro, e não busca contexto', async () => {
@@ -194,22 +212,24 @@ describe('drenarSaidaDosCanais — a reserva impede envio duplo', () => {
   it('erro do provedor volta para a fila até a quinta, e então desiste', async () => {
     const falso = bancoFalso([linha('a')])
     let n = 0
-    registrar('evolution', {
-      nome: 'evolution',
-      async enviar() {
-        n += 1
-        return { ok: false, erro: 'HTTP 500: fora do ar' }
-      },
-    })
+    const original = globalThis.fetch
+    globalThis.fetch = (async () => {
+      n += 1
+      return new Response('fora do ar', { status: 500 })
+    }) as typeof fetch
 
-    for (let i = 1; i <= MAXIMO_DE_TENTATIVAS; i++) {
-      await drenarSaidaDosCanais(falso.cliente, 50)
-      if (i < MAXIMO_DE_TENTATIVAS) {
-        expect(falso.estado.get('a')!.status).toBe('na_fila')
+    try {
+      for (let i = 1; i <= MAXIMO_DE_TENTATIVAS; i++) {
+        await drenarSaidaDosCanais(falso.cliente, 50)
+        if (i < MAXIMO_DE_TENTATIVAS) {
+          expect(falso.estado.get('a')!.status).toBe('na_fila')
+        }
       }
+      expect(n).toBe(MAXIMO_DE_TENTATIVAS)
+      expect(falso.estado.get('a')!.status).toBe('falhou')
+    } finally {
+      globalThis.fetch = original
     }
-    expect(n).toBe(MAXIMO_DE_TENTATIVAS)
-    expect(falso.estado.get('a')!.status).toBe('falhou')
   })
 })
 
@@ -240,20 +260,22 @@ describe('devolução de reservas órfãs', () => {
        deve continuar entregando o que consegue em vez de parar inteira. */
     const falso = bancoFalso([linha('a')])
     let envios = 0
-    registrar('evolution', {
-      nome: 'evolution',
-      async enviar() {
-        envios += 1
-        return { ok: true }
-      },
-    })
+    const original = globalThis.fetch
+    globalThis.fetch = (async () => {
+      envios += 1
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
     falso.cliente.devolverOrfas = async () => {
       throw new Error('function channel_devolver_reservas_orfas does not exist')
     }
 
-    const r = await drenarSaidaDosCanais(falso.cliente, 50)
-    expect(r.enviadas).toBe(1)
-    expect(envios).toBe(1)
+    try {
+      const r = await drenarSaidaDosCanais(falso.cliente, 50)
+      expect(r.enviadas).toBe(1)
+      expect(envios).toBe(1)
+    } finally {
+      globalThis.fetch = original
+    }
   })
 })
 
