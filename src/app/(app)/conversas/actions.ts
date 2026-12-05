@@ -11,7 +11,10 @@ import type { ActionState } from '@/lib/actions/estado'
 
 const canalSchema = z.object({
   name: z.string().trim().min(2, 'Dê um nome ao canal (ex.: WhatsApp da matriz).').max(120),
-  kind: z.enum(['whatsapp', 'email', 'bitrix24', 'n8n']),
+  /* A lista acompanha `TipoDeCanal` (src/lib/canais/rotulos.ts). Sem `evolution`
+     aqui, o formulário deixaria escolher o tipo e a ação recusaria ao salvar —
+     que é um erro que só aparece no clique, depois de a pessoa preencher tudo. */
+  kind: z.enum(['whatsapp', 'evolution', 'email', 'bitrix24', 'n8n']),
   secret_ref: z
     .union([
       z.literal(''),
@@ -112,8 +115,8 @@ export async function salvarCanal(
 
   /*
    * 32 bytes em hexa. O token vai na URL que o provedor chama, então ele É a
-   * credencial de entrada — e, no caso do N8N e do e-mail, é a ÚNICA (nenhum dos
-   * dois assina). Por isso o tamanho não é negociável.
+   * credencial de entrada — e, no caso do N8N, do e-mail e da Evolution, é a
+   * ÚNICA (nenhum dos três assina). Por isso o tamanho não é negociável.
    */
   const plain = randomBytes(32).toString('hex')
   const hash = createHash('sha256').update(plain).digest('hex')
