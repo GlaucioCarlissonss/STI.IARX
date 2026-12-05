@@ -20,6 +20,12 @@ export const mensagemNormalizadaSchema = z.object({
   /**
    * O id da mensagem no provedor. É a idempotência — e ela não é opcional no
    * WhatsApp, que reentrega o webhook por desenho quando não recebe 200 rápido.
+   *
+   * A ingestão deduplica por `(channel_id, external_id)` e o índice é PARCIAL
+   * (`where external_id is not null`): mensagem sem id aqui entra e, na
+   * reentrega, entra de novo. Por isso o adaptador da Evolution descarta o que
+   * vem sem id — perder uma mensagem é melhor que mostrar a mesma pergunta duas
+   * vezes no chamado.
    */
   externo: z.string().trim().min(1).max(200).optional(),
   /** Telefone em E.164, endereço de e-mail, id de usuário do Bitrix24. */
@@ -51,9 +57,17 @@ export const mensagemNormalizadaSchema = z.object({
 
 export type MensagemNormalizada = z.infer<typeof mensagemNormalizadaSchema>
 
-/** O que a rota sabe do canal antes de interpretar o corpo. */
+/**
+ * O que a rota sabe do canal antes de interpretar o corpo.
+ *
+ * `kind` é uma UNIÃO DE TIPOS, e não `string`, para o adaptador receber o tipo
+ * certo sem `as never` na chamada da fila de saída. Ela carrega os mesmos valores
+ * de `TipoDeCanal` (rotulos.ts) e do CHECK de `channels.kind` (migração 0065):
+ * acrescentar um tipo num lugar sem o outro quebra o build aqui, que é onde se
+ * quer que quebre.
+ */
 export interface CanalResolvido {
-  kind: 'whatsapp' | 'email' | 'bitrix24' | 'n8n'
+  kind: 'whatsapp' | 'evolution' | 'email' | 'bitrix24' | 'n8n'
   status: string
   config: Record<string, unknown>
   secret_ref: string | null
@@ -80,10 +94,10 @@ export interface Provedor {
    * conteúdo — que é o ponto: um corpo não autenticado não deve nem ser
    * interpretado.
    *
-   * Um provedor sem assinatura (N8N, a maioria dos relés de e-mail) devolve
-   * `true` e se apoia no segredo da URL. Está dito em cada adaptador qual é o
-   * caso, porque "este canal não verifica assinatura" é uma informação de
-   * segurança, não um detalhe.
+   * Um provedor sem assinatura (N8N, a maioria dos relés de e-mail, e a
+   * Evolution) devolve `true` e se apoia no segredo da URL. Está dito em cada
+   * adaptador qual é o caso, porque "este canal não verifica assinatura" é uma
+   * informação de segurança, não um detalhe.
    */
   verificar(bruto: Uint8Array, cabecalhos: Headers, canal: CanalResolvido): boolean
 
