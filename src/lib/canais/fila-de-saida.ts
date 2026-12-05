@@ -28,6 +28,12 @@ export async function clienteDaSaida(): Promise<ClienteDaSaida> {
   const POR_LOTE = 100
 
   return {
+    async devolverOrfas() {
+      const { data, error } = await supabase.rpc('channel_devolver_reservas_orfas')
+      if (error) throw new Error(`Devolução de reservas falhou: ${error.message}`)
+      return Number(data ?? 0)
+    },
+
     async reservar(limite) {
       const { data, error } = await supabase.rpc('channel_reservar_saida', { p_limite: limite })
       if (error) throw new Error(`Reserva da fila falhou: ${error.message}`)
@@ -79,15 +85,14 @@ export async function clienteDaSaida(): Promise<ClienteDaSaida> {
             contato: { external_id: string } | null
           }>) {
             for (const l of linhas) {
-              if (l.conversation_id === cv.id) {
-                const atual = mapa.get(l.id)
-                mapa.set(l.id, {
-                  conversa: cv.contato?.external_id
-                    ? { contato: { external_id: cv.contato.external_id } }
-                    : null,
-                  canal: atual?.canal ?? null,
-                })
-              }
+              if (l.conversation_id !== cv.id) continue
+              const atual = mapa.get(l.id)
+              mapa.set(l.id, {
+                conversa: cv.contato?.external_id
+                  ? { contato: { external_id: cv.contato.external_id } }
+                  : null,
+                canal: atual?.canal ?? null,
+              })
             }
           }
         }
