@@ -3,7 +3,8 @@ import { NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { provedorConfigurado } from '@/lib/mail/provedor'
 import { drenarCaixaDeSaida, type ClienteDaCaixa } from '@/lib/mail/caixa-de-saida'
-import { drenarSaidaDosCanais, type ClienteDaSaida } from '@/lib/canais/saida'
+import { drenarSaidaDosCanais } from '@/lib/canais/saida'
+import { clienteDaSaida } from '@/lib/canais/fila-de-saida'
 import {
   avisarEpisodios,
   destinoConfigurado,
@@ -16,10 +17,10 @@ import {
  *
  * ## Por que um endpoint, e não `pg_cron`
  *
- * O Supabase desta instalação é auto-hospedado sob Coolify, e não dá para
- * afirmar daqui que `pg_cron` está instalado. Um endpoint protegido é chamado
- * por qualquer agendador — cron do Coolify, GitHub Actions, `pg_net` se houver
- * `pg_cron`, ou um `curl` no crontab de uma máquina qualquer. Portável, e
+ * Porque o agendamento do projeto é o `agendador` do `compose.producao.yml`
+ * (`docs/24` §0), que chama esta rota a cada `JOBS_INTERVALO_SEG` — e porque um
+ * endpoint protegido é chamado por qualquer agendador: cron do sistema, um
+ * contêiner de `curl`, ou o próprio `pg_cron` se um dia houver. Portável, e
  * testável sem agendador nenhum.
  *
  * ## O terceiro uso de `service_role`, declarado
@@ -174,8 +175,25 @@ export async function POST(request: Request) {
    * convite de avaliação), e comentário público num chamado com conversa aberta
    * vira mensagem na fila pela trigger da 0034. Drenar antes deles deixaria essa
    * resposta esperando o ciclo seguinte.
+   *
+   * O cliente NÃO é o `supabase` desta rota. A fila passou a usar reserva atômica
+   * (migração 0066), e a reserva precisa do papel de serviço por um caminho que
+   * execute a função SQL — `fila-de-saida.ts` escolhe entre o driver local e o
+   * RPC do Supabase. O cabeçalho de `saida.ts` descreve o defeito de envio duplo
+   * que isso corrige.
+   *
+   * Falha da fila não derruba o resto da execução: os trabalhos acima já rodaram,
+   * e devolver 500 aqui faria o agendador tratar o ciclo inteiro como perdido —
+   * inclusive o que deu certo.
    */
-  const canais = await drenarSaidaDosCanais(supabase as unknown as ClienteDaSaida)
+  let canais: Awaited<ReturnType<typeof drenarSaidaDosCanais>> | { erro: string }
+  try {
+    canais = await drenarSaidaDosCanais(await clienteDaSaida())
+  } catch (e) {
+    const mensagem = e instanceof Error ? e.message : 'falha desconhecida'
+    console.error('[jobs] saída dos canais', mensagem)
+    canais = { erro: mensagem }
+  }
 
   return NextResponse.json({
     executado_em: new Date().toISOString(),
