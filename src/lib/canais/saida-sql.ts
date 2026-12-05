@@ -38,6 +38,15 @@ const LOTE_DE_CONTEXTO = 100
 
 export function clienteDaSaidaLocal(): ClienteDaSaida {
   return {
+    async devolverOrfas() {
+      const { rows } = await executarNaSessao(
+        SESSAO_DE_SERVICO,
+        `select public.channel_devolver_reservas_orfas() as n`,
+        [],
+      )
+      return Number((rows[0] as Record<string, unknown> | undefined)?.['n'] ?? 0)
+    },
+
     async reservar(limite) {
       const { rows } = await executarNaSessao(
         SESSAO_DE_SERVICO,
