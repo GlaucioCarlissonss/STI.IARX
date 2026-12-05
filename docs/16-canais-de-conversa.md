@@ -271,10 +271,56 @@ A `base_url` do canal aponta para o Evolution **pela rede interna**
 próprio app (`http://app:3000/api/canais/<token>`). **Nada disso sai para a
 internet** — e é assim que a URL do webhook nunca vaza.
 
-**Se a VPS já tem proxy ocupando 80/443** (Coolify com Traefik, por exemplo), o
-Caddy do `compose.producao.yml` **não sobe**: ele precisa entrar atrás do proxy
-existente ou virar mais um serviço dele. Publicar um compose que assume as portas
-livres num host que já as tem é falha na primeira subida, não em produção.
+**Se a VPS já tem proxy ocupando 80/443** (Coolify com Traefik), o Caddy do
+`compose.producao.yml` **não sobe e não deve subir**: ele brigaria pelas portas
+com o Traefik. Nesse caso o TLS é do Traefik (Let's Encrypt automático, via
+`acme.httpchallenge`), e a configuração é: criar o registro A do subdomínio,
+cadastrar a aplicação no Coolify com FQDN e porta 3000, e **não** publicar o
+Caddy. No Next: `HOSTNAME=0.0.0.0`, TLS é do proxy.
+
+## 3.6 O webhook quando o Evolution roda em outro host, orquestrador ou rede
+
+Esta é a pegadinha que derruba a integração no primeiro dia, e ela é de REDE, não
+de código.
+
+A `base_url` do canal e a URL do webhook só funcionam se **o STI e o Evolution
+conseguirem se ver**. No `compose.producao.yml` os dois estão na rede `interna` do
+mesmo projeto, então `http://evolution:8080` e `http://app:3000` resolvem — é o
+que os comentários acima supõem.
+
+**Se o Evolution roda em outro host, ou num contêiner de outra stack** (Coolify
+cria uma rede por projeto), essa suposição cai e o erro que aparece **não diz
+isso**:
+
+- o nome `evolution` responde `EAI_AGAIN` (falha de DNS do Docker);
+- ou `bad address`, quando quem resolve é outro contêiner;
+- ou o webhook simplesmente nunca chega, sem erro nenhum do lado da Evolution.
+
+Medido num caso real (05/12/2026): o contêiner do Evolution estava numa bridge
+própria (`10.0.7.4`), sem rede compartilhada com o Traefik nem com o n8n. Nem o
+proxy nem o vizinho o alcançavam por nome.
+
+**O que fazer**, em ordem de preferência:
+
+1. **Pôr os dois na mesma rede Docker.** No Coolify, é ligar a opção de conectar o
+   serviço a uma rede existente (o mesmo remédio usado para o Ollama). Aí
+   `http://evolution:8080` volta a valer e nada mais muda.
+2. **Alcançar por IP do contêiner**, se a rede for compartilhada mas o DNS não:
+   `base_url = http://10.0.7.4:8080`. Funciona e é frágil — o IP muda quando o
+   contêiner é recriado.
+3. **Publicar o Evolution atrás do proxy** (por exemplo em
+   `evolution.iarx.com.br`, só com acesso restrito) e apontar a `base_url` para
+   ele. É a opção que **aumenta a superfície pública** do serviço que guarda o
+   pareamento de todos os números — por isso é a última, e não a primeira.
+
+O webhook do Evolution para o STI tem o mesmo problema, na direção contrária: ele
+precisa alcançar `http://app:3000/api/canais/<token>` (ou o endereço público do
+STI). As duas pontas têm de estar resolvíveis, e cada uma falha em silêncio.
+
+**O que nunca muda**: o segredo do webhook está na URL, e esta documentação não
+autoriza publicá-la. Se a opção 3 for escolhida, restrinja por IP ou por
+autenticação no proxy — o token de 32 bytes é a única defesa da Evolution, e uma
+URL pública num log de proxy entrega tudo.
 
 ### Como provar que está funcionando
 
