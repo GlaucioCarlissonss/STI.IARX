@@ -1,5 +1,6 @@
 'use server'
 
+import { after } from 'next/server'
 import { z } from 'zod'
 import { uuid } from '@/lib/schemas/campos'
 import { createClient } from '@/lib/supabase/server'
@@ -113,5 +114,50 @@ export async function responderNaConversa(
 
   if (error) return { error: mensagemDeErro(error) }
 
-  return { success: 'Mensagem enviada para a fila do canal.' }
+  /*
+   * DRENA AGORA, e não espera o agendador.
+   *
+   * O `agendador` do `compose.producao.yml` chama `/api/jobs/run` a cada
+   * `JOBS_INTERVALO_SEG` — 300 segundos por padrão. Num chat, cinco minutos de
+   * espera é o cliente achando que ninguém o atendeu.
+   *
+   * ## Por que isto é seguro, e por que era perigoso antes
+   *
+   * Antes da migração 0066, drenar aqui era uma armadilha:
+   * `drenarSaidaDosCanais` lia as linhas `na_fila` e só marcava `enviada` depois
+   * de enviar, sem reserva. Um dreno imediato e o do agendador, sobrepostos,
+   * liam a MESMA mensagem e o cliente recebia a resposta DUAS vezes — medido, não
+   * suposto.
+   *
+   * Agora a reserva é atômica (`channel_reservar_saida`, `FOR UPDATE SKIP
+   * LOCKED`): o segundo dreno pula o que o primeiro reservou.
+   *
+   * ## Por que `after`, e não `await` nem `void`
+   *
+   *   · `await` faria o atendente esperar o provedor responder para ver
+   *     "enviada", e uma lentidão do WhatsApp viraria lentidão da tela;
+   *   · `void` deixaria a promessa solta, e o processo pode encerrar antes de ela
+   *     terminar — a mensagem ficaria em `enviando` até a devolução de órfã, dez
+   *     minutos depois.
+   *
+   * `after` roda DEPOIS que a resposta sai, com o runtime ainda vivo.
+   *
+   * ## Por que a falha não vira erro na tela
+   *
+   * O comentário já está gravado, e o atendente não tem o que fazer com "o
+   * WhatsApp está fora do ar". Se o envio falhar, a mensagem volta para a fila
+   * com backoff e o agendador a pega. O erro vai para o log, onde tem quem o
+   * resolva.
+   */
+  after(async () => {
+    try {
+      const { drenarSaidaDosCanais } = await import('@/lib/canais/saida')
+      const { clienteDaSaida } = await import('@/lib/canais/fila-de-saida')
+      await drenarSaidaDosCanais(await clienteDaSaida())
+    } catch (e) {
+      console.error('[conversas] drenagem imediata falhou', e instanceof Error ? e.message : e)
+    }
+  })
+
+  return { success: 'Mensagem enviada.' }
 }
