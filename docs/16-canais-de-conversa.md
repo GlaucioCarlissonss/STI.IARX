@@ -211,18 +211,70 @@ a oficial é a recomendada, e está dito na tela.
 
 ### O que a VPS precisa
 
-Dois contêineres a mais (`evolution`, `evolution-banco`) e um de cache
-(`evolution-redis`), todos na rede `interna` e **sem publicar porta**. A api key
-do Evolution é **global na instância** — não existe chave por número. É por isso
-que a recomendação é **um contêiner por cliente** a partir do quarto, e uma
-instância compartilhada só no piloto. O plano completo, com custo em etapas e o
-que ainda não foi medido, está em `artifacts/plano-implantacao-whatsapp.md` fora
-deste repositório.
+Três contêineres a mais (`evolution`, `evolution-banco`, `evolution-redis`), na
+rede `interna` e **sem publicar porta**. A api key do Evolution é **global na
+instância** — não existe chave por número. É por isso que a recomendação é **um
+contêiner por cliente** a partir do quarto, e uma instância compartilhada só no
+piloto.
+
+**Imagem**: `evoapicloud/evolution-api:v2.3.8`. O repositório `atendai/…` **não
+existe mais** (404 no Docker Hub, conferido em 05/12/2026), e a 2.4.x exige
+ativação de licença — atualizar para ela é decisão de licenciamento, não de
+infraestrutura.
+
+**Memória**: **224 MB em repouso e 318 MB de pico**, medidos em contêiner com
+duas instâncias — mas **nenhuma pareada**. Sessão pareada carrega mais (Signal
+store, sincronização de contatos) e **esse número não foi medido**. Trate 224 MB
+como piso.
+
+**Onde a sessão mora — e por que isso decide o backup.** Na 2.3.8,
+`defineAuthState()` escolhe nesta ordem:
+
+1. `PROVIDER_SESSION` habilitado → provider externo;
+2. `CACHE_REDIS_ENABLED && CACHE_REDIS_SAVE_INSTANCES` → **hash no Redis**;
+3. `DATABASE_SAVE_DATA_INSTANCE` → tabela `Session` do Postgres.
+
+O `compose.producao.yml` usa a opção 2. Com ela, **o diretório
+`/evolution/instances` fica vazio** e a tabela `Session` do Postgres também. Quem
+guarda o pareamento é o volume do **Redis**, e é ele que o backup precisa copiar.
+
+A primeira versão deste trabalho copiava `/evolution/instances` — um tar de
+diretório vazio, que imprimia "Pronto" e não salvava o pareamento. Corrigido em
+`scripts/backup.sh`.
+
+Por isso o `evolution-redis` roda com `--appendonly yes` e volume próprio: com o
+`--save ''` que estava antes, **um restart do Redis apagaria o pareamento de
+todos os clientes**.
+
+**Duas armadilhas que quebram a reconexão sem que nada pareça errado**:
+
+- **Mesmo Redis, mesmo prefixo**: a chave da sessão é
+  `<CACHE_REDIS_PREFIX_KEY>:<módulo>:<instanceId>`. Dois contêineres dividindo um
+  Redis com o mesmo prefixo entram em `440 connectionReplaced` em laço e derrubam
+  um ao outro. Um Redis por cliente resolve.
+- **`connectionStatus = 'close'` no banco**: no boot, o monitor recarrega as
+  instâncias e auto-conecta **só as que ficaram `open` ou `connecting`**. Uma
+  instância marcada `close` é pulada mesmo com as credenciais intactas no Redis.
+
+**Reconexão**: contêiner que morre com o volume preservado reconecta **sem QR**,
+porque o Baileys carrega as credenciais salvas. Isso é comportamento documentado
+do Baileys; **não foi observado** nesta instalação, que nunca teve sessão pareada.
+
+**Depois de ban não há o que restaurar**: os códigos que não reconectam
+(`401 loggedOut`, `403 forbidden`, `402`, `406`) disparam `logout.instance`, e o
+`cleaningUp()` **apaga o hash do Redis** e o diretório da instância. Restaurar o
+backup traria uma credencial que o WhatsApp já recusou. O backup protege contra
+disco e contra `down -v` — não contra ban.
 
 A `base_url` do canal aponta para o Evolution **pela rede interna**
 (`http://evolution:8080`), e o endpoint que o Evolution chama de volta é o do
 próprio app (`http://app:3000/api/canais/<token>`). **Nada disso sai para a
 internet** — e é assim que a URL do webhook nunca vaza.
+
+**Se a VPS já tem proxy ocupando 80/443** (Coolify com Traefik, por exemplo), o
+Caddy do `compose.producao.yml` **não sobe**: ele precisa entrar atrás do proxy
+existente ou virar mais um serviço dele. Publicar um compose que assume as portas
+livres num host que já as tem é falha na primeira subida, não em produção.
 
 ### Como provar que está funcionando
 
@@ -390,3 +442,7 @@ Honestidade sobre o alcance dos testes, do mesmo jeito que em
 - **`next build` não rodou.** Não há como compilar o projeto neste ambiente, e
   é por isso que o primeiro `docker compose -f compose.producao.yml up -d
   --build` numa VPS de teste é obrigatório antes de qualquer produção.
+- **A reconexão sem QR depois de o contêiner morrer não foi observada** — é
+  comportamento documentado do Baileys, e a leitura do código da 2.3.8 confirma o
+  caminho. Observar exige uma sessão pareada e um restart de propósito, e é a
+  primeira coisa a fazer no piloto.
